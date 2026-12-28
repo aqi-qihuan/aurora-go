@@ -318,7 +318,8 @@ Authorization: Bearer <JWT_TOKEN>
 | POST | `/api/admin/upload/batch` | 批量上传文件 |
 | POST | `/api/admin/upload/image` | 上传图片 |
 | GET | `/api/admin/portfolios` | 作品集后台列表（含隐藏项） |
-| PUT | `/api/admin/portfolios` | 更新作品集信息（封面/排序/推荐/可见性） |
+| POST | `/api/admin/portfolios` | 新建作品（手动添加，不随 GitHub 同步被清理） |
+| PUT | `/api/admin/portfolios` | 更新作品集信息（封面/在线演示地址/排序/置顶/可见性） |
 | DELETE | `/api/admin/portfolios` | 删除作品集 |
 | POST | `/api/admin/portfolios/sync` | 手动触发 GitHub 作品集同步 |
 

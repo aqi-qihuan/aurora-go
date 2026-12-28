@@ -307,6 +307,7 @@ func (r *Router) registerAdminRoutes(rg *gin.RouterGroup) {
 
 	// --- 作品集管理（PortfolioController） ---
 	rg.GET("/portfolios", r.PortfolioHandler.ListAdmin)
+	rg.POST("/portfolios", r.PortfolioHandler.Create)
 	rg.PUT("/portfolios", r.PortfolioHandler.Update)
 	rg.DELETE("/portfolios", r.PortfolioHandler.Delete)
 	rg.POST("/portfolios/sync", r.PortfolioHandler.Sync)

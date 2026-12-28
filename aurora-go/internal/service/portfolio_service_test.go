@@ -276,6 +276,45 @@ func TestPortfolioDTO_JSONSerialization(t *testing.T) {
 	}
 }
 
+// ===== normalizePortfolioURL / manualRepoID 测试 =====
+
+func TestNormalizePortfolioURL(t *testing.T) {
+	tests := []struct {
+		name       string
+		raw        string
+		allowEmpty bool
+		want       string
+		wantErr    bool
+	}{
+		{"HTTPS 地址", "https://www.aqi125.cn", false, "https://www.aqi125.cn", false},
+		{"HTTP 地址", "http://localhost:8080/demo", false, "http://localhost:8080/demo", false},
+		{"首尾空格裁剪", "  https://example.com/demo  ", false, "https://example.com/demo", false},
+		{"允许留空", "   ", true, "", false},
+		{"必填为空", "  ", false, "", true},
+		{"拒绝 javascript 协议", "javascript:alert(1)", true, "", true},
+		{"拒绝 ftp 协议", "ftp://example.com", true, "", true},
+		{"拒绝缺少主机", "https://", true, "", true},
+		{"拒绝纯文本", "example.com", true, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := normalizePortfolioURL(tt.raw, tt.allowEmpty)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("normalizePortfolioURL(%q) err = %v; wantErr = %v", tt.raw, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("normalizePortfolioURL(%q) = %q; want %q", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestManualRepoID(t *testing.T) {
+	if manualRepoID(1) != -1 || manualRepoID(42) != -42 {
+		t.Errorf("manualRepoID should return negative of record id")
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (s == sub || indexOf(s, sub) >= 0)
 }

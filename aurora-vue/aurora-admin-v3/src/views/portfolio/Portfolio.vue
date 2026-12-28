@@ -47,6 +47,13 @@
         <div class="toolbar-left">
           <el-button
             type="primary"
+            :icon="Plus"
+            @click="openCreateModel"
+            class="btn-create">
+            <span>新建作品</span>
+          </el-button>
+          <el-button
+            type="primary"
             :icon="Refresh"
             :loading="syncing"
             @click="handleSync"
@@ -102,12 +109,27 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column v-if="!isMobile" prop="language" label="语言" width="120" align="center">
+        <el-table-column v-if="!isMobile" prop="language" label="语言" width="110" align="center">
           <template #default="{ row }">
             <div class="lang-cell">
               <span class="lang-dot" :style="{ background: langColor(row.language) }"></span>
               <span>{{ row.language || '-' }}</span>
             </div>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="!isMobile" prop="homepage" label="在线演示" :min-width="170" align="left">
+          <template #default="{ row }">
+            <a
+              v-if="row.homepage"
+              :href="row.homepage"
+              target="_blank"
+              rel="noopener"
+              class="demo-link"
+              :title="row.homepage">
+              <el-icon><TopRight /></el-icon>
+              <span>{{ row.homepage }}</span>
+            </a>
+            <span v-else class="demo-empty">未设置</span>
           </template>
         </el-table-column>
         <el-table-column v-if="!isMobile" prop="stargazersCount" label="Star" width="100" align="center" sortable>
@@ -132,7 +154,7 @@
               <el-tooltip content="编辑" placement="top" :show-after="500">
                 <button class="action-btn edit" @click="openEditModel(row)"><el-icon><Edit /></el-icon></button>
               </el-tooltip>
-              <el-tooltip content="访问仓库" placement="top" :show-after="500">
+              <el-tooltip v-if="row.htmlUrl" content="访问仓库" placement="top" :show-after="500">
                 <button class="action-btn visit" @click="visitRepo(row.htmlUrl)"><el-icon><TopRight /></el-icon></button>
               </el-tooltip>
               <el-tooltip content="删除" placement="top" :show-after="500">
@@ -179,6 +201,13 @@
         <h3>编辑作品</h3>
         <p class="dialog-subtitle">{{ editForm.name }}</p>
         <el-form :model="editForm" class="portfolio-form" label-position="top">
+          <el-form-item label="在线演示地址">
+            <el-input
+              v-model="editForm.homepage"
+              placeholder="https://...（留空则不显示在线演示按钮）"
+              class="form-input"
+              clearable />
+          </el-form-item>
           <el-form-item label="自定义封面 URL">
             <el-input
               v-model="editForm.cover"
@@ -222,6 +251,91 @@
         </div>
       </template>
     </el-dialog>
+
+    <!-- 新建作品对话框 -->
+    <el-dialog v-model="createFlag" width="560px" class="modern-dialog" :show-close="false">
+      <div class="dialog-icon-wrapper primary"><el-icon><Plus /></el-icon></div>
+      <div class="dialog-content">
+        <h3>新建作品</h3>
+        <p class="dialog-subtitle">手动添加作品到作品集，不随 GitHub 同步被覆盖</p>
+        <el-form
+          ref="createFormRef"
+          :model="createForm"
+          :rules="createRules"
+          class="portfolio-form"
+          label-position="top">
+          <el-form-item label="作品名称" prop="name">
+            <el-input v-model="createForm.name" placeholder="例如：Aurora 博客" class="form-input" maxlength="128" />
+          </el-form-item>
+          <el-form-item label="作品描述">
+            <el-input
+              v-model="createForm.description"
+              type="textarea"
+              :rows="2"
+              placeholder="简要介绍作品功能与亮点"
+              class="form-input form-textarea"
+              maxlength="500" />
+          </el-form-item>
+          <el-form-item label="仓库地址" prop="htmlUrl">
+            <el-input
+              v-model="createForm.htmlUrl"
+              placeholder="https://github.com/owner/repo"
+              class="form-input"
+              clearable />
+          </el-form-item>
+          <el-form-item label="在线演示地址" prop="homepage">
+            <el-input
+              v-model="createForm.homepage"
+              placeholder="https://...（选填，填写后前台显示「在线演示」按钮）"
+              class="form-input"
+              clearable />
+          </el-form-item>
+          <el-form-item label="自定义封面 URL" prop="cover">
+            <el-input
+              v-model="createForm.cover"
+              placeholder="选填，留空则使用语言色块默认封面"
+              class="form-input"
+              clearable />
+          </el-form-item>
+          <el-form-item label="编程语言">
+            <el-input v-model="createForm.language" placeholder="例如：Vue / Go / TypeScript" class="form-input" maxlength="64" />
+          </el-form-item>
+          <el-form-item label="排序权重">
+            <el-input-number
+              v-model="createForm.sort"
+              :min="0"
+              :max="9999"
+              controls-position="right"
+              class="form-input-number" />
+            <span class="form-hint">数值越大越靠前</span>
+          </el-form-item>
+          <el-form-item label="展示状态">
+            <el-switch
+              v-model="createForm.isVisible"
+              :active-value="1"
+              :inactive-value="0"
+              active-text="显示"
+              inactive-text="隐藏"
+              inline-prompt />
+          </el-form-item>
+          <el-form-item label="首页置顶">
+            <el-switch
+              v-model="createForm.isFeatured"
+              :active-value="1"
+              :inactive-value="0"
+              active-text="置顶"
+              inactive-text="普通"
+              inline-prompt />
+          </el-form-item>
+        </el-form>
+      </div>
+      <template #footer>
+        <div class="dialog-footer">
+          <el-button @click="createFlag = false" class="btn-cancel">取消</el-button>
+          <el-button type="primary" :loading="creating" @click="submitCreate" class="btn-confirm">确认创建</el-button>
+        </div>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -229,7 +343,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElNotification, ElMessageBox } from 'element-plus'
 import {
-  Refresh, Delete, Search, Clock, Edit, EditPen, Warning, TopRight,
+  Refresh, Delete, Search, Clock, Edit, EditPen, Warning, TopRight, Plus,
   Star, View, FolderOpened, Histogram
 } from '@element-plus/icons-vue'
 import request from '@/utils/request'
@@ -241,6 +355,9 @@ const loading = ref(true)
 const syncing = ref(false)
 const deleteFlag = ref(false)
 const editFlag = ref(false)
+const createFlag = ref(false)
+const creating = ref(false)
+const createFormRef = ref(null)
 const portfolioIdList = ref([])
 const portfolioList = ref([])
 const keywords = ref(null)
@@ -251,11 +368,48 @@ const count = ref(0)
 const editForm = reactive({
   id: null,
   name: '',
+  homepage: '',
   cover: '',
   sort: 0,
   isFeatured: 0,
   isVisible: 1
 })
+
+const createForm = reactive({
+  name: '',
+  description: '',
+  htmlUrl: '',
+  homepage: '',
+  cover: '',
+  language: '',
+  sort: 0,
+  isFeatured: 0,
+  isVisible: 1
+})
+
+const httpUrlRule = (message, required = false) => ({
+  validator: (_rule, value, callback) => {
+    const v = (value || '').trim()
+    if (!v) {
+      return required ? callback(new Error(message)) : callback()
+    }
+    try {
+      const u = new URL(v)
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        return callback()
+      }
+    } catch (_) { /* fall through */ }
+    callback(new Error('请输入以 http:// 或 https:// 开头的有效地址'))
+  },
+  trigger: 'blur'
+})
+
+const createRules = {
+  name: [{ required: true, message: '请输入作品名称', trigger: 'blur' }],
+  htmlUrl: [httpUrlRule('请输入仓库地址', true)],
+  homepage: [httpUrlRule('请输入在线演示地址')],
+  cover: [httpUrlRule('请输入有效的封面地址')]
+}
 
 // 统计
 const visibleCount = computed(() => portfolioList.value.filter(p => p.isVisible === 1).length)
@@ -324,11 +478,47 @@ const handleSync = () => {
   }).catch(() => {})
 }
 
+// 新建
+const openCreateModel = () => {
+  Object.assign(createForm, {
+    name: '',
+    description: '',
+    htmlUrl: '',
+    homepage: '',
+    cover: '',
+    language: '',
+    sort: 0,
+    isFeatured: 0,
+    isVisible: 1
+  })
+  createFormRef.value?.clearValidate?.()
+  createFlag.value = true
+}
+
+const submitCreate = () => {
+  createFormRef.value?.validate((valid) => {
+    if (!valid) return
+    creating.value = true
+    request.post('/admin/portfolios', createForm).then(({ data }) => {
+      creating.value = false
+      if (data.code === 200 || data.flag) {
+        ElNotification.success({ title: '成功', message: data.message || '作品已创建' })
+        createFlag.value = false
+        current.value = 1
+        listPortfolios()
+      } else {
+        ElNotification.error({ title: '失败', message: data.message || '创建失败' })
+      }
+    }).catch(() => { creating.value = false })
+  })
+}
+
 // 编辑
 const openEditModel = (row) => {
   Object.assign(editForm, {
     id: row.id,
     name: row.name,
+    homepage: row.homepage || '',
     cover: row.cover || '',
     sort: row.sort || 0,
     isFeatured: row.isFeatured,
@@ -398,6 +588,8 @@ const visitRepo = (url) => {
 .toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 16px; }
 .toolbar-left { display: flex; gap: 12px; }
 .toolbar-right { display: flex; align-items: center; gap: 12px; }
+.btn-create { background: var(--primary, #3b82f6); border: none; border-radius: 10px; font-weight: 500; height: 40px; padding: 0 20px; transition: all 0.2s ease; }
+.btn-create:hover { transform: translateY(-2px); box-shadow: 0 4px 12px color-mix(in srgb, var(--primary, #3b82f6) 35%, transparent); }
 .btn-sync { background: linear-gradient(135deg, #8b5cf6, #6366f1); border: none; border-radius: 10px; font-weight: 500; height: 40px; padding: 0 20px; transition: all 0.2s ease; }
 .btn-sync:hover { transform: translateY(-2px); box-shadow: 0 4px 12px rgba(139,92,246,0.4); }
 .btn-batch-delete { border-radius: 10px; font-weight: 500; height: 40px; padding: 0 20px; transition: all 0.2s ease; }
@@ -430,6 +622,12 @@ const visitRepo = (url) => {
 /* 语言 */
 .lang-cell { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 13px; color: var(--text-secondary, #6b7280); }
 .lang-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+
+/* 在线演示 */
+.demo-link { display: inline-flex; align-items: center; gap: 6px; max-width: 220px; color: var(--primary, #3b82f6); font-size: 13px; text-decoration: none; }
+.demo-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.demo-link:hover { text-decoration: underline; }
+.demo-empty { font-size: 13px; color: var(--text-secondary, #9ca3af); }
 
 /* Star */
 .star-cell { display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 14px; font-weight: 500; color: var(--text-primary, #1f2937); }
@@ -479,6 +677,8 @@ const visitRepo = (url) => {
 .form-input { width: 100%; }
 .form-input :deep(.el-input__wrapper) { border-radius: 10px; box-shadow: 0 0 0 1px var(--border-default, #e5e7eb); height: 44px; }
 .form-input :deep(.el-input__wrapper.is-focus) { box-shadow: 0 0 0 2px rgba(59,130,246,0.2), 0 0 0 1px #3b82f6; }
+.form-textarea :deep(.el-textarea__inner) { border-radius: 10px; box-shadow: 0 0 0 1px var(--border-default, #e5e7eb); padding: 10px 12px; }
+.form-textarea :deep(.el-textarea__inner:focus) { box-shadow: 0 0 0 2px rgba(59,130,246,0.2), 0 0 0 1px #3b82f6; }
 .form-input-number { width: 200px; }
 .form-hint { margin-left: 12px; font-size: 12px; color: var(--text-secondary, #9ca3af); }
 
@@ -497,6 +697,8 @@ const visitRepo = (url) => {
 [data-theme="dark"] .dialog-content h3 { color: var(--text-primary, #f9fafb); }
 [data-theme="dark"] .dialog-content p { color: var(--text-secondary, #9ca3af); }
 [data-theme="dark"] .form-input :deep(.el-input__wrapper) { background: var(--bg-elevated, #374151); }
+[data-theme="dark"] .form-textarea :deep(.el-textarea__inner) { background: var(--bg-elevated, #374151); }
+[data-theme="dark"] .demo-link { color: var(--primary-light, #60a5fa); }
 [data-theme="dark"] .search-input :deep(.el-input__wrapper) { background: var(--bg-elevated, #374151); }
 [data-theme="dark"] .portfolio-form :deep(.el-form-item__label) { color: var(--text-primary, #f9fafb); }
 [data-theme="dark"] .form-hint { color: var(--text-secondary, #9ca3af); }
@@ -507,7 +709,7 @@ const visitRepo = (url) => {
   .stats-row { grid-template-columns: 1fr; }
   .toolbar { flex-direction: column; align-items: stretch; }
   .toolbar-left, .toolbar-right { width: 100%; }
-  .btn-sync, .btn-batch-delete { width: 100%; }
+  .btn-create, .btn-sync, .btn-batch-delete { width: 100%; }
   .search-input { width: 100%; }
   .pagination-wrapper { justify-content: center; }
   .repo-desc { max-width: 160px; }

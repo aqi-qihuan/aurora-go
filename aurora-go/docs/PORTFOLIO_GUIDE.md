@@ -1,6 +1,6 @@
 # Portfolio 作品集模块指南
 
-> 模块定位：首页/作品集页展示个人 GitHub 仓库，通过定时任务自动同步仓库快照，后台可覆盖封面/排序/置顶/可见性。
+> 模块定位：首页/作品集页展示个人 GitHub 仓库与手动新建作品，通过定时任务自动同步仓库快照，后台可覆盖封面/在线演示地址/排序/置顶/可见性。
 
 ---
 
@@ -41,8 +41,9 @@
 
 **索引**：`uk_repo_id`（唯一）、`idx_visible_featured`（is_visible, is_featured, sort）
 
-**人工配置字段**（同步时保留）：`cover` / `sort` / `is_featured` / `is_visible`
-**动态同步字段**：其余字段每次同步覆盖
+**人工配置字段**（同步时保留）：`cover` / `homepage` / `sort` / `is_featured` / `is_visible`
+**动态同步字段**：其余字段每次同步覆盖（仅 `repo_id > 0` 的 GitHub 同步记录）
+**手动新建作品**：`repo_id = -id`（负数），与 GitHub 仓库 ID 区分，GitHub 同步清理时不会误删
 
 ---
 
@@ -83,7 +84,8 @@
 | 方法 | 路径 | 说明 | Handler |
 |:---|:---|:---|:---|
 | GET | `/api/admin/portfolios` | 分页查询（含隐藏项，支持关键词） | `PortfolioHandler.ListAdmin` |
-| PUT | `/api/admin/portfolios` | 编辑作品（封面/排序/置顶/可见性） | `PortfolioHandler.Update` |
+| POST | `/api/admin/portfolios` | 新建作品（后台手动添加） | `PortfolioHandler.Create` |
+| PUT | `/api/admin/portfolios` | 编辑作品（封面/在线演示地址/排序/置顶/可见性） | `PortfolioHandler.Update` |
 | DELETE | `/api/admin/portfolios` | 批量删除（body: `[id1, id2, ...]`） | `PortfolioHandler.Delete` |
 | POST | `/api/admin/portfolios/sync` | 手动触发 GitHub 同步 | `PortfolioHandler.Sync` |
 
@@ -91,19 +93,38 @@
 - `keywords`：模糊匹配 name / full_name / description
 - `pageNum` / `pageSize`：分页
 
+**Create 请求体**（`PortfolioCreateVO`）：
+
+```json
+{
+  "name": "Aurora 博客",
+  "description": "个人技术博客",
+  "htmlUrl": "https://github.com/aqi-qihuan/aurora",
+  "homepage": "https://www.aqi125.cn",
+  "cover": "https://ws.aqi125.cn/cover.png",
+  "language": "Vue",
+  "sort": 100,
+  "isFeatured": 1,
+  "isVisible": 1
+}
+```
+
+> `name`、`htmlUrl` 必填；外链仅允许 `http://` / `https://`；`isVisible` 默认 1、`isFeatured` 默认 0。创建后 `repo_id = -id`，不会被 GitHub 同步清理。
+
 **Update 请求体**（`PortfolioVO`）：
 
 ```json
 {
   "id": 1,
   "cover": "https://ws.aqi125.cn/new-cover.png",
+  "homepage": "https://www.aqi125.cn",
   "sort": 200,
   "isFeatured": 1,
   "isVisible": 1
 }
 ```
 
-> `isFeatured` / `isVisible` 为指针类型，`null` 表示不更新；`oneof=0 1` 校验仅允许 0 或 1。
+> `homepage` 为 `*string`，传 `null` 表示不更新，传 `""` 表示清空在线演示地址；`isFeatured` / `isVisible` 为指针类型，`null` 表示不更新；`oneof=0 1` 校验仅允许 0 或 1。
 
 ---
 
@@ -123,9 +144,9 @@
 
 ### 4.2 upsert 策略
 
-- **新增仓库**：插入完整记录，`is_visible=1`（默认可见）、`is_featured=0`、`sort=0`、`cover=""`
-- **已存在仓库**：仅更新动态字段（name/description/star/fork/topics/...），**保留** `cover`/`sort`/`is_featured`/`is_visible`
-- **GitHub 已删除的仓库**：自动从 `t_portfolio` 删除
+- **新增仓库**：插入完整记录，`is_visible=1`（默认可见）、`is_featured=0`、`sort=0`、`cover=""`，首次 `homepage` 取 GitHub 仓库 homepage
+- **已存在仓库**：仅更新动态字段（name/description/star/fork/topics/...），**保留** `cover`/`homepage`/`sort`/`is_featured`/`is_visible`
+- **GitHub 已删除的仓库**：仅自动删除 `repo_id > 0` 的同步记录，后台手动新建作品（`repo_id < 0`）不受影响
 
 ### 4.3 GitHub API 限制
 
@@ -182,8 +203,8 @@ scheduler.GitHubSyncFunc = registry.Portfolio.SyncFromGitHub
 |:---|:---|
 | `internal/model/portfolio.go` | GORM 实体定义 |
 | `internal/dto/portfolio_dto.go` | 前台/后台展示 DTO |
-| `internal/vo/portfolio_vo.go` | 后台编辑请求 VO（含校验） |
-| `internal/service/portfolio_service.go` | 业务逻辑（查询/编辑/删除/同步） |
+| `internal/vo/portfolio_vo.go` | 后台新建/编辑请求 VO（含校验） |
+| `internal/service/portfolio_service.go` | 业务逻辑（查询/新建/编辑/删除/同步） |
 | `internal/handler/portfolio_handler.go` | HTTP 处理器 |
 | `internal/scheduler/github_sync_job.go` | 定时任务入口 |
 | `internal/scheduler/job_invoke.go` | 任务注册 |

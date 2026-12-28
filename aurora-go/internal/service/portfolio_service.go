@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -99,11 +100,66 @@ func (s *PortfolioService) ListAdmin(ctx context.Context, cond dto.ConditionVO, 
 	}, nil
 }
 
-// UpdatePortfolio 后台编辑（仅覆盖人工配置项：封面/排序/置顶/可见性）
+// CreatePortfolio 后台手动新建作品（repo_id 使用负数 ID，避免被 GitHub 同步当成陈旧记录清理）
+func (s *PortfolioService) CreatePortfolio(ctx context.Context, v vo.PortfolioCreateVO) error {
+	htmlURL, err := normalizePortfolioURL(v.HtmlURL, false)
+	if err != nil {
+		return err
+	}
+	homepage, err := normalizePortfolioURL(v.Homepage, true)
+	if err != nil {
+		return err
+	}
+	cover, err := normalizePortfolioURL(v.Cover, true)
+	if err != nil {
+		return err
+	}
+	isVisible := int8(1)
+	if v.IsVisible != nil {
+		isVisible = *v.IsVisible
+	}
+	isFeatured := int8(0)
+	if v.IsFeatured != nil {
+		isFeatured = *v.IsFeatured
+	}
+	p := model.Portfolio{
+		Name:        strings.TrimSpace(v.Name),
+		Description: strings.TrimSpace(v.Description),
+		HtmlURL:     htmlURL,
+		Homepage:    homepage,
+		Cover:       cover,
+		Language:    strings.TrimSpace(v.Language),
+		Sort:        v.Sort,
+		IsFeatured:  isFeatured,
+		IsVisible:   isVisible,
+		Topics:      "[]",
+		RepoID:      -time.Now().UnixNano(), // 事务内创建后替换为 -id
+	}
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&p).Error; err != nil {
+			return err
+		}
+		return tx.Model(&model.Portfolio{}).Where("id = ?", p.ID).Update("repo_id", manualRepoID(p.ID)).Error
+	})
+	if err != nil {
+		return fmt.Errorf("新建作品集失败: %w", err)
+	}
+	s.invalidateCache(ctx)
+	return nil
+}
+
+// UpdatePortfolio 后台编辑（仅覆盖人工配置项：封面/在线演示地址/排序/置顶/可见性）
 func (s *PortfolioService) UpdatePortfolio(ctx context.Context, v vo.PortfolioVO) error {
 	updates := map[string]interface{}{}
 	if v.Cover != "" {
 		updates["cover"] = v.Cover
+	}
+	if v.Homepage != nil {
+		homepage, err := normalizePortfolioURL(*v.Homepage, true)
+		if err != nil {
+			return err
+		}
+		updates["homepage"] = homepage
 	}
 	updates["sort"] = v.Sort
 	if v.IsFeatured != nil {
@@ -125,6 +181,25 @@ func (s *PortfolioService) UpdatePortfolio(ctx context.Context, v vo.PortfolioVO
 	s.invalidateCache(ctx)
 	return nil
 }
+
+// normalizePortfolioURL 规范化并校验作品集外链，仅允许 http/https，避免 javascript: 等危险协议
+func normalizePortfolioURL(raw string, allowEmpty bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if allowEmpty {
+			return "", nil
+		}
+		return "", errors.ErrInvalidParams.WithMsg("链接地址不能为空")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", errors.ErrInvalidParams.WithMsg("链接地址必须以 http:// 或 https:// 开头")
+	}
+	return trimmed, nil
+}
+
+// manualRepoID 手动新建作品使用负数 repo_id，与 GitHub 仓库 ID（恒为正数）区分
+func manualRepoID(id uint) int64 { return -int64(id) }
 
 // DeletePortfolios 批量删除
 func (s *PortfolioService) DeletePortfolios(ctx context.Context, ids []uint) error {
@@ -173,9 +248,9 @@ func (s *PortfolioService) SyncFromGitHub(ctx context.Context) error {
 		synced++
 	}
 
-	// 删除数据库中已不在 GitHub 仓库列表里的陈旧记录（仓库被删除/改名/exclude 后自动清理）
+	// 仅清理 GitHub 同步记录（repo_id > 0）中已不在仓库列表的陈旧记录，保留后台手动新建作品（repo_id < 0）
 	if len(syncedRepoIDs) > 0 {
-		if err := s.db.WithContext(ctx).Where("repo_id NOT IN ?", syncedRepoIDs).Delete(&model.Portfolio{}).Error; err != nil {
+		if err := s.db.WithContext(ctx).Where("repo_id > 0 AND repo_id NOT IN ?", syncedRepoIDs).Delete(&model.Portfolio{}).Error; err != nil {
 			slog.Warn("清理陈旧作品记录失败", "error", err)
 		}
 	}
@@ -249,13 +324,12 @@ func (s *PortfolioService) upsertPortfolio(ctx context.Context, r githubRepo) er
 		return s.db.WithContext(ctx).Create(&p).Error
 	}
 
-	// 已存在：仅更新动态字段，保留 cover/sort/is_featured/is_visible
+	// 已存在：仅更新动态字段，保留人工配置项 cover/homepage/sort/is_featured/is_visible
 	return s.db.WithContext(ctx).Model(&existing).Updates(map[string]interface{}{
 		"name":             r.Name,
 		"full_name":        r.FullName,
 		"description":      r.Description,
 		"html_url":         r.HTMLURL,
-		"homepage":         r.Homepage,
 		"language":         r.Language,
 		"stargazers_count": r.StargazersCount,
 		"forks_count":      r.ForksCount,

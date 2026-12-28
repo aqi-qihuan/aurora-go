@@ -61,7 +61,23 @@ func (h *PortfolioHandler) ListAdmin(c *gin.Context) {
 	util.ResponseSuccess(c, result)
 }
 
-// Update 后台编辑作品（封面/排序/置顶/可见性）
+// Create 后台新建作品
+// @Tags 作品集
+// @Router /api/admin/portfolios [post]
+func (h *PortfolioHandler) Create(c *gin.Context) {
+	var v vo.PortfolioCreateVO
+	if err := c.ShouldBindJSON(&v); err != nil {
+		bindParamError(c, err)
+		return
+	}
+	if err := h.svc.CreatePortfolio(c.Request.Context(), v); err != nil {
+		util.ResponseError(c, err)
+		return
+	}
+	util.ResponseSuccess(c, "作品已创建")
+}
+
+// Update 后台编辑作品（封面/在线演示地址/排序/置顶/可见性）
 // @Tags 作品集
 // @Router /api/admin/portfolios [put]
 func (h *PortfolioHandler) Update(c *gin.Context) {
