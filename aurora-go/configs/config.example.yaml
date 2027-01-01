@@ -22,8 +22,8 @@ mysql:
   user: root
   password: ""                    # 由 .env (AURORA_MYSQL_PASSWORD) 覆盖
   dbname: aurora
-  max_open_conns: 20
-  max_idle_conns: 5
+  max_open_conns: 50           # 首页/仪表盘聚合查询并发较高，建议 50
+  max_idle_conns: 15
   max_lifetime: 1800
 
 redis:

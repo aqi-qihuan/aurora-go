@@ -50,27 +50,27 @@ func cleanIPAddress(ip string) string {
 	if ip == "" {
 		return ""
 	}
-	
+
 	// 1. 先按空格分割，取第一部分（处理 "95.40.12.12 0" 或 "110.184.180. \n10" 等情况）
 	// Fields会自动处理多个空格、制表符等空白字符
 	parts := strings.Fields(ip)
 	if len(parts) > 0 {
 		ip = parts[0]
 	}
-	
+
 	// 2. 移除换行符、回车符和制表符（处理 "110.184.180.\n10" 这种情况）
 	ip = strings.ReplaceAll(ip, "\n", "")
 	ip = strings.ReplaceAll(ip, "\r", "")
 	ip = strings.ReplaceAll(ip, "\t", "")
-	
+
 	// 3. 如果包含逗号，取第一部分（处理 X-Forwarded-For 格式）
 	if idx := strings.Index(ip, ","); idx > 0 {
 		ip = ip[:idx]
 	}
-	
+
 	// 4. 最后移除首尾空格
 	ip = strings.TrimSpace(ip)
-	
+
 	return ip
 }
 
@@ -126,7 +126,7 @@ func (s *UserAuthService) Register(ctx context.Context, reg vo.RegisterVO) (*dto
 		if tx.Model(&model.UserAuth{}).Where("username = ?", email).Count(&count); count > 0 {
 			return errors.ErrUsernameExists
 		}
-		
+
 		// 检查邮箱
 		if tx.Model(&model.UserInfo{}).Where("email = ?", email).Count(&count); count > 0 {
 			return errors.ErrEmailExists
@@ -161,9 +161,9 @@ func (s *UserAuthService) Register(ctx context.Context, reg vo.RegisterVO) (*dto
 
 		// 创建认证信息
 		auth = model.UserAuth{
-			UserID:   user.ID,
-			Username: email,
-			Password: string(hashedPwd),
+			UserID:    user.ID,
+			Username:  email,
+			Password:  string(hashedPwd),
 			LoginType: 1, // 邮箱登录
 		}
 		if err := tx.Create(&auth).Error; err != nil {
@@ -300,7 +300,7 @@ func (s *UserAuthService) Logout(ctx context.Context, userID uint) error {
 // GetUserInfoByID 根据ID获取用户详情
 func (s *UserAuthService) GetUserInfoByID(ctx context.Context, id uint) (*dto.UserDTO, error) {
 	var user model.UserInfo
-	
+
 	err := s.db.WithContext(ctx).
 		Preload("Roles").
 		First(&user, id).Error
@@ -328,7 +328,7 @@ func (s *UserAuthService) UpdateUserInfo(ctx context.Context, id uint, vo vo.Upd
 
 	// Step 2: 构建更新字段
 	updates := make(map[string]interface{})
-	
+
 	if vo.Nickname != nil && *vo.Nickname != "" {
 		updates["nickname"] = *vo.Nickname
 	}
@@ -385,9 +385,32 @@ func (s *UserAuthService) ChangePassword(ctx context.Context, id uint, vo vo.Pas
 	if err := s.db.WithContext(ctx).Model(&auth).Update("password", string(hashedPwd)).Error; err != nil {
 		return fmt.Errorf("修改密码失败: %w", err)
 	}
+	s.clearUserSessions(ctx, auth.UserID)
 
 	slog.Info("密码修改成功", "user_info_id", id)
 	return nil
+}
+
+// clearUserSessions 清除某用户全部登录方式（邮箱/QQ 等）的 Redis Session，改密后强制重新登录
+func (s *UserAuthService) clearUserSessions(ctx context.Context, userInfoID uint) {
+	if s.rdb == nil || userInfoID == 0 {
+		return
+	}
+	var auths []model.UserAuth
+	if err := s.db.WithContext(ctx).Select("id").Where("user_info_id = ?", userInfoID).Find(&auths).Error; err != nil {
+		slog.Warn("查询用户认证记录失败，跳过清理Session", "user_info_id", userInfoID, "error", err)
+		return
+	}
+	if len(auths) == 0 {
+		return
+	}
+	fields := make([]string, 0, len(auths))
+	for _, a := range auths {
+		fields = append(fields, fmt.Sprintf("%d", a.ID))
+	}
+	if err := s.rdb.HDel(ctx, constant.LoginUser, fields...).Err(); err != nil {
+		slog.Warn("清理用户Redis Session失败", "user_info_id", userInfoID, "error", err)
+	}
 }
 
 // ResetPassword 通过邮箱验证码重置密码（对标Java UserAuthServiceImpl.updatePassword）
@@ -401,7 +424,7 @@ func (s *UserAuthService) ResetPassword(ctx context.Context, email string, code 
 	// 4. 检查邮箱是否已注册（对标Java checkUser: t_user_auth.username = email）
 	var auth model.UserAuth
 	if err := s.db.WithContext(ctx).
-		Select("id").
+		Select("id", "user_info_id").
 		Where("username = ? AND login_type = 1", email).
 		First(&auth).Error; err != nil {
 		if errors.IsStd(err, gorm.ErrRecordNotFound) {
@@ -423,6 +446,7 @@ func (s *UserAuthService) ResetPassword(ctx context.Context, email string, code 
 		Update("password", string(hashedPwd)).Error; err != nil {
 		return fmt.Errorf("修改密码失败: %w", err)
 	}
+	s.clearUserSessions(ctx, auth.UserID)
 
 	slog.Info("密码重置成功", "email", email, "user_auth_id", auth.ID)
 	return nil
@@ -447,6 +471,7 @@ func (s *UserAuthService) UpdateAdminPassword(ctx context.Context, id uint, newP
 	if err := s.db.WithContext(ctx).Model(&auth).Update("password", string(hashedPwd)).Error; err != nil {
 		return fmt.Errorf("修改密码失败: %w", err)
 	}
+	s.clearUserSessions(ctx, auth.UserID)
 
 	slog.Info("管理员密码修改成功", "user_info_id", id)
 	return nil
@@ -565,11 +590,11 @@ func (s *UserAuthService) ListUsers(ctx context.Context, cond dto.ConditionVO, p
 			if !row.CreateTime.IsZero() {
 				createTime = &row.CreateTime
 			}
-			
+
 			// 清理 IP 地址中的换行符、空格和尾部数字
 			ipAddress := cleanIPAddress(row.IpAddress)
 			ipSource := cleanIPAddress(row.IpSource)
-			
+
 			userMap[row.UserInfoId] = &dto.UserAdminDTO{
 				ID:            row.ID,
 				UserInfoId:    row.UserInfoId,

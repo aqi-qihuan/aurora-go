@@ -46,30 +46,38 @@ axios.interceptors.response.use(
     if (response.data.flag) {
       return response
     }
+    const clearLogin = () => {
+      if (userStore.userInfo !== '') {
+        userStore.userInfo = ''
+        userStore.token = ''
+        userStore.accessArticles = []
+      }
+      sessionStorage.removeItem('token')
+    }
     switch (response.data.code) {
-      case 50000: {
+      case 50000:
+      case 500: {
         proxy.$notify({
           title: 'Error',
-          message: '系统异常',
+          message: response.data.message || '系统异常',
           type: 'error'
         })
         break
       }
-      case 40001: {
+      case 40001:
+      case 401: {
         proxy.$notify({
           title: 'Error',
-          message: '用户未登录',
+          message: response.data.message || '用户未登录',
           type: 'error'
         })
-        if (userStore.userInfo !== '') {
-          userStore.userInfo = ''
-          userStore.token = ''
-          userStore.accessArticles = []
-          sessionStorage.removeItem('token')
-        }
+        clearLogin()
         break
       }
       default: {
+        if (response.data.code === 0 && /未登录|Token无效|Token已过期|Session已过期/i.test(response.data.message || '')) {
+          clearLogin()
+        }
         proxy.$notify({
           title: 'Error',
           message: response.data.message,
@@ -81,6 +89,26 @@ axios.interceptors.response.use(
     return response
   },
   (error) => {
+    const status = error.response?.status
+    if (status === 401) {
+      if (userStore.userInfo !== '') {
+        userStore.userInfo = ''
+        userStore.token = ''
+        userStore.accessArticles = []
+      }
+      sessionStorage.removeItem('token')
+      proxy.$notify({
+        title: 'Error',
+        message: error.response?.data?.message || '登录已过期，请重新登录',
+        type: 'error'
+      })
+    } else if (status === 429) {
+      proxy.$notify({
+        title: 'Error',
+        message: error.response?.data?.message || '请求过于频繁，请稍后再试',
+        type: 'error'
+      })
+    }
     return Promise.reject(error)
   }
 )

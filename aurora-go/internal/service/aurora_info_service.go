@@ -17,15 +17,15 @@ import (
 // AuroraInfoService 首页信息聚合服务 (对标 Java AuroraInfoController + BlogInfoService)
 // 使用 goroutine + sync.WaitGroup 并发查询6大数据模块
 type AuroraInfoService struct {
-	db                  *gorm.DB
-	statsService        *RedisStatsService // Redis 统计服务
+	db                   *gorm.DB
+	statsService         *RedisStatsService    // Redis 统计服务
 	websiteConfigService *WebsiteConfigService // 网站配置服务
 }
 
 func NewAuroraInfoService(db *gorm.DB, statsService *RedisStatsService, websiteConfigService *WebsiteConfigService) *AuroraInfoService {
 	return &AuroraInfoService{
-		db:                  db,
-		statsService:        statsService,
+		db:                   db,
+		statsService:         statsService,
 		websiteConfigService: websiteConfigService,
 	}
 }
@@ -33,6 +33,14 @@ func NewAuroraInfoService(db *gorm.DB, statsService *RedisStatsService, websiteC
 // GetHomeInfo 获取首页聚合数据 (前台首页, 对标 /api/home/info)
 // 对标Java版 getAuroraHomeInfo()，并发查询: 文章列表/置顶推荐/分类列表/标签云/友链/说说/网站配置/统计数据
 func (s *AuroraInfoService) GetHomeInfo(ctx context.Context) (*dto.HomeInfoDTO, error) {
+	// 首页聚合结果缓存 30 秒，显著降低高并发下 MySQL 连接池压力
+	if s.statsService != nil {
+		var cached dto.HomeInfoDTO
+		if err := s.statsService.CacheGet(ctx, homeInfoCacheKey, &cached); err == nil {
+			return &cached, nil
+		}
+	}
+
 	var info dto.HomeInfoDTO
 	var wg sync.WaitGroup
 
@@ -144,11 +152,25 @@ func (s *AuroraInfoService) GetHomeInfo(ctx context.Context) (*dto.HomeInfoDTO, 
 
 	wg.Wait()
 
+	if s.statsService != nil {
+		if err := s.statsService.CacheSet(ctx, homeInfoCacheKey, &info, 30*time.Second); err != nil {
+			slog.Warn("写入首页聚合缓存失败", "error", err)
+		}
+	}
+
 	return &info, nil
 }
 
 // GetAdminDashboard 后台管理首页数据 (对标 Java AuroraInfoServiceImpl.getAuroraAdminInfo)
 func (s *AuroraInfoService) GetAdminDashboard(ctx context.Context) (*dto.AuroraAdminInfoDTO, error) {
+	// 后台仪表盘聚合缓存 15 秒，避免频繁刷新触发大量并发统计查询
+	if s.statsService != nil {
+		var cached dto.AuroraAdminInfoDTO
+		if err := s.statsService.CacheGet(ctx, adminDashboardCacheKey, &cached); err == nil {
+			return &cached, nil
+		}
+	}
+
 	var info dto.AuroraAdminInfoDTO
 	var wg sync.WaitGroup
 
@@ -189,13 +211,13 @@ func (s *AuroraInfoService) GetAdminDashboard(ctx context.Context) (*dto.AuroraA
 	// Java: uniqueViewService.listUniqueViews() → UniqueViewMapper.xml 直接查 t_unique_view 表
 	// Go增强: 合并数据库历史数据 + 今天Redis实时数据，确保数据及时性
 	util.SafeGo(&wg, func() {
-		
+
 		// 对标 Java: DateUtil.beginOfDay(DateUtil.offsetDay(new Date(), -7)) ~ DateUtil.endOfDay(new Date())
 		// 关键修复: 使用 beginOfDay 和 endOfDay 确保查询完整的日期范围
 		now := time.Now()
-		startTime := now.AddDate(0, 0, -7).Truncate(24 * time.Hour)                     // 7天前的 00:00:00
-		endTime := now.Truncate(24 * time.Hour).Add(24*time.Hour).Add(-time.Second)     // 今天的 23:59:59
-		
+		startTime := now.AddDate(0, 0, -7).Truncate(24 * time.Hour)                   // 7天前的 00:00:00
+		endTime := now.Truncate(24 * time.Hour).Add(24 * time.Hour).Add(-time.Second) // 今天的 23:59:59
+
 		type UniqueViewRow struct {
 			Day        string `gorm:"column:day"`
 			ViewsCount int    `gorm:"column:views_count"`
@@ -204,16 +226,16 @@ func (s *AuroraInfoService) GetAdminDashboard(ctx context.Context) (*dto.AuroraA
 		s.db.WithContext(ctx).
 			Table("t_unique_view").
 			Select(`DATE_FORMAT(create_time, "%Y-%m-%d") as day, views_count`).
-			Where("create_time >= ? AND create_time <= ?", startTime, endTime).  // 修复: 使用 >= 和 endOfDay
+			Where("create_time >= ? AND create_time <= ?", startTime, endTime). // 修复: 使用 >= 和 endOfDay
 			Order("create_time ASC").
 			Find(&rows)
-		
+
 		// 构建日期 -> 访客数的映射
 		viewMap := make(map[string]int)
 		for _, r := range rows {
 			viewMap[r.Day] = r.ViewsCount
 		}
-		
+
 		// 补充今天的实时数据（从 Redis 获取）
 		today := now.Format("2006-01-02")
 		if s.statsService != nil {
@@ -222,7 +244,7 @@ func (s *AuroraInfoService) GetAdminDashboard(ctx context.Context) (*dto.AuroraA
 				viewMap[today] = int(todayCount)
 			}
 		}
-		
+
 		// 生成最近7天的完整数据（缺失日期补0，对齐前端趋势图需求）
 		result := make([]dto.UniqueViewDTO, 0, 7)
 		for i := 6; i >= 0; i-- {
@@ -233,7 +255,7 @@ func (s *AuroraInfoService) GetAdminDashboard(ctx context.Context) (*dto.AuroraA
 				ViewsCount: count,
 			})
 		}
-		
+
 		info.UniqueViewDTOs = result
 	})
 
@@ -264,14 +286,14 @@ func (s *AuroraInfoService) GetAdminDashboard(ctx context.Context) (*dto.AuroraA
 
 	// 7. 分类列表 (对标Java CategoryMapper.xml listCategories: SQL JOIN统计)
 	util.SafeGo(&wg, func() {
-		
+
 		// 使用 SQL 直接统计每个分类的文章数量（对标 Java Mapper XML）
 		type CategoryWithCount struct {
 			ID           uint
 			CategoryName string
 			ArticleCount int
 		}
-		
+
 		var categories []CategoryWithCount
 		s.db.WithContext(ctx).
 			Table("t_category c").
@@ -292,7 +314,7 @@ func (s *AuroraInfoService) GetAdminDashboard(ctx context.Context) (*dto.AuroraA
 
 	// 8. 标签列表 (对标Java TagMapper.xml listTags: SQL JOIN统计文章数)
 	util.SafeGo(&wg, func() {
-		
+
 		// 对标Java: SELECT t.id, tag_name, COUNT(aat.article_id) AS count FROM t_tag t
 		// LEFT JOIN (SELECT a.id AS article_id, at.tag_id AS tag_id FROM t_article_tag at
 		// LEFT JOIN t_article a ON at.article_id = a.id WHERE a.is_delete = 0 AND a.STATUS in (1, 2)) aat
@@ -302,7 +324,7 @@ func (s *AuroraInfoService) GetAdminDashboard(ctx context.Context) (*dto.AuroraA
 			TagName      string `gorm:"column:tag_name"`
 			ArticleCount int    `gorm:"column:count"`
 		}
-		
+
 		var tags []TagWithCount
 		s.db.WithContext(ctx).
 			Table("t_tag t").
@@ -357,7 +379,7 @@ func (s *AuroraInfoService) GetAdminDashboard(ctx context.Context) (*dto.AuroraA
 			for _, item := range topArticles {
 				var articleID uint
 				fmt.Sscanf(item.Member.(string), "%d", &articleID)
-				
+
 				if title, ok := titleMap[articleID]; ok && title != "" {
 					validRanks = append(validRanks, dto.ArticleRankDTO{
 						ArticleTitle: title,
@@ -365,13 +387,19 @@ func (s *AuroraInfoService) GetAdminDashboard(ctx context.Context) (*dto.AuroraA
 					})
 				}
 			}
-			
+
 			info.ArticleRankDTOs = validRanks
 		} else {
 			info.ArticleRankDTOs = []dto.ArticleRankDTO{}
 		}
 	} else {
 		info.ArticleRankDTOs = []dto.ArticleRankDTO{}
+	}
+
+	if s.statsService != nil {
+		if err := s.statsService.CacheSet(ctx, adminDashboardCacheKey, &info, 15*time.Second); err != nil {
+			slog.Warn("写入后台仪表盘缓存失败", "error", err)
+		}
 	}
 
 	return &info, nil
@@ -396,7 +424,7 @@ func (s *AuroraInfoService) getTopArticles(ctx context.Context) ([]dto.ArticleCa
 		Order("is_top DESC, create_time DESC").
 		Limit(5).
 		Find(&articles).Error
-	
+
 	list := make([]dto.ArticleCardDTO, len(articles))
 	for i, a := range articles {
 		list[i] = toSimpleArticleCard(&a)
@@ -422,14 +450,23 @@ func (s *AuroraInfoService) getLatestArticles(ctx context.Context) ([]dto.Articl
 }
 
 func (s *AuroraInfoService) getCategories(ctx context.Context) ([]dto.CategoryDTO, error) {
-	var categories []model.Category
+	type categoryWithCount struct {
+		ID           uint   `gorm:"column:id"`
+		CategoryName string `gorm:"column:category_name"`
+		ArticleCount int    `gorm:"column:article_count"`
+	}
+	var rows []categoryWithCount
 	err := s.db.WithContext(ctx).
-		Select("id, category_name").
-		Find(&categories).Error
+		Table("t_category c").
+		Select("c.id, c.category_name, COUNT(a.id) AS article_count").
+		Joins("LEFT JOIN t_article a ON c.id = a.category_id AND a.is_delete = 0 AND a.status IN (1, 2)").
+		Group("c.id").
+		Order("c.id ASC").
+		Find(&rows).Error
 
-	list := make([]dto.CategoryDTO, len(categories))
-	for i, c := range categories {
-		list[i] = dto.CategoryDTO{ID: c.ID, CategoryName: c.CategoryName, ArticleCount: 0}
+	list := make([]dto.CategoryDTO, len(rows))
+	for i, c := range rows {
+		list[i] = dto.CategoryDTO{ID: c.ID, CategoryName: c.CategoryName, ArticleCount: c.ArticleCount}
 	}
 	return list, err
 }

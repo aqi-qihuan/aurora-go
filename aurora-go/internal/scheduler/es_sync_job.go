@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"github.com/aurora-go/aurora/internal/dto"
@@ -39,74 +40,78 @@ const (
 	esIndexName     = "article"
 )
 
-// Run 执行ES全量同步
+// Run 执行ES全量同步（增量 upsert + 清理陈旧文档，不删除重建索引，同步期间搜索不中断）
 func (j *ESSyncJob) Run(ctx context.Context, params ...interface{}) error {
-	// Step 0: 检查ES是否可用 (对标Java elasticsearchClient==null)
 	if search.Client == nil {
 		slog.Warn("Elasticsearch客户端未启用, 跳过ES全量同步")
 		return nil
 	}
 
 	startTime := time.Now()
-	slog.Info("开始ES全量数据同步...")
-
-	// Step 1: 删除现有索引 (对标Java elasticsearchClient.indices().delete(d -> d.index("article")))
 	fullIndexName := search.Client.GetFullIndexName(esIndexName)
-	if err := search.Client.DeleteIndex(ctx, fullIndexName); err != nil {
-		// 索引不存在不视为错误
-		slog.Debug("删除旧索引结果(不存在时忽略)", "index", fullIndexName, "error", err)
+	slog.Info("开始ES文章同步...", "index", fullIndexName)
+
+	// Step 1: 确保索引存在且具备 IK 分词 mapping（已存在则为 no-op，不再先删索引导致搜索中断）
+	if err := search.Client.CreateIndex(ctx, fullIndexName, search.ArticleIndexMapping()); err != nil {
+		return fmt.Errorf("确保 ES 索引存在失败: %w", err)
 	}
 
-	// Step 2: 查询所有已发布文章 (对标Java articleService.list())
-	var total int64
+	// Step 2: 分页读取所有公开未删除文章，按文档 _id upsert 到 ES
 	offset := 0
 	batchNum := 0
+	total := 0
+	failedBatches := 0
+	keepIDs := make([]string, 0, 128)
 
 	for {
 		var articles []model.Article
-		
 		query := j.db.WithContext(ctx).
-			Where("is_delete = 0 AND status = 1"). // 只同步未删除且公开的文章
+			Where("is_delete = 0 AND status = 1").
 			Order("id ASC").
 			Limit(esSyncBatchSize).
 			Offset(offset)
-		
-		result := query.Find(&articles)
-		if result.Error != nil {
-			return fmt.Errorf("failed to query articles: %w", result.Error)
-		}
 
+		if err := query.Find(&articles).Error; err != nil {
+			return fmt.Errorf("查询文章失败: %w", err)
+		}
 		if len(articles) == 0 {
-			break // 没有更多数据了
+			break
 		}
 
 		batchNum++
-		
-		// Step 3: 批量索引到ES (对标Java for(article : articles) { es.index(...) })
 		if err := search.Client.BulkIndex(ctx, fullIndexName, articles); err != nil {
-			// 批次失败记录警告但继续处理下一批
+			failedBatches++
 			slog.Error("批量索引失败", "batch", batchNum, "count", len(articles), "error", err)
 		} else {
+			for i := range articles {
+				keepIDs = append(keepIDs, strconv.FormatUint(uint64(articles[i].ID), 10))
+			}
 			slog.Debug("批次索引成功", "batch", batchNum, "count", len(articles))
 		}
 
-		total += int64(len(articles))
+		total += len(articles)
 		offset += len(articles)
-
-		// 避免过于频繁的请求
 		if len(articles) == esSyncBatchSize {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
 
-	duration := time.Since(startTime)
-	slog.Info("ES全量数据同步完成",
+	if failedBatches > 0 {
+		return fmt.Errorf("ES 同步有 %d 个批次失败，跳过陈旧文档清理以保留旧数据", failedBatches)
+	}
+
+	// Step 3: 清理 ES 中已不存在/已下线/已删除的陈旧文档
+	if err := search.Client.DeleteDocumentsNotIn(ctx, fullIndexName, keepIDs); err != nil {
+		return fmt.Errorf("清理 ES 陈旧文档失败: %w", err)
+	}
+
+	slog.Info("ES 文章同步完成",
 		"total_articles", total,
 		"batches", batchNum,
-		"duration", duration.String(),
+		"kept_docs", len(keepIDs),
+		"duration", time.Since(startTime).String(),
 		"index", fullIndexName,
 	)
-
 	return nil
 }
 

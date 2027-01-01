@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/aurora-go/aurora/internal/model"
 
@@ -30,8 +31,8 @@ func NewMySQLSearchStrategy(db *gorm.DB) *MySQLSearchStrategy {
 //  4. 大小写不敏感匹配（先尝试lower再尝试upper，对标Java双重查找）
 //
 // 性能说明:
-//  - LIKE '%keyword%' 无法利用索引，适合中小数据量(<10万条)
-//  - 大数据量场景建议启用ES搜索引擎
+//   - LIKE '%keyword%' 无法利用索引，适合中小数据量(<10万条)
+//   - 大数据量场景建议启用ES搜索引擎
 func (s *MySQLSearchStrategy) SearchArticles(ctx context.Context, keywords string, current, size int) ([]map[string]interface{}, int, error) {
 	keywords = strings.TrimSpace(keywords)
 	if keywords == "" {
@@ -149,21 +150,29 @@ func (s *MySQLSearchStrategy) highlightArticle(
 
 // ==================== 工具函数 ====================
 
-// indexOfIgnoreCase 大小写不敏感的子串定位（对标Java String.indexOf）
+// indexOfIgnoreCase 大小写不敏感的子串定位，返回 rune（字符）索引以适配中文等多字节文本
 func indexOfIgnoreCase(s, substr string) int {
-	return strings.Index(strings.ToLower(s), strings.ToLower(substr))
+	if substr == "" {
+		return 0
+	}
+	idx := strings.Index(strings.ToLower(s), strings.ToLower(substr))
+	if idx < 0 {
+		return -1
+	}
+	return utf8.RuneCountInString(s[:idx])
 }
 
 // extractAndHighlight 从文本中提取关键词上下文并添加高亮标记
 //
 // 对标Java:
-//   int preIndex = contentIndex > 15 ? contentIndex - 15 : 0;
-//   String preText = item.getArticleContent().substring(preIndex, contentIndex);
-//   int last = contentIndex + keywords.length();
-//   int postLength = item.getArticleContent().length() - last;
-//   int postIndex = postLength > 35 ? last + 35 : last + postLength;
-//   String postText = item.getArticleContent().substring(contentIndex, postIndex);
-//   articleContent = (preText + postText).replaceAll(keywords.toLowerCase(), PRE_TAG + keywords + POST_TAG);
+//
+//	int preIndex = contentIndex > 15 ? contentIndex - 15 : 0;
+//	String preText = item.getArticleContent().substring(preIndex, contentIndex);
+//	int last = contentIndex + keywords.length();
+//	int postLength = item.getArticleContent().length() - last;
+//	int postIndex = postLength > 35 ? last + 35 : last + postLength;
+//	String postText = item.getArticleContent().substring(contentIndex, postIndex);
+//	articleContent = (preText + postText).replaceAll(keywords.toLowerCase(), PRE_TAG + keywords + POST_TAG);
 func extractAndHighlight(
 	text string, index int,
 	lowerKW, upperKW string, isLower bool,
@@ -179,10 +188,18 @@ func extractAndHighlight(
 	}
 
 	// 计算后文截取范围（对标Java Math.min(length, index+kwLen+35)）
-	kwLen := len([]rune(lowerKW))
+	kwLen := utf8.RuneCountInString(lowerKW)
 	postEnd := index + kwLen + postLen
 	if postEnd > totalLen {
 		postEnd = totalLen
+	}
+
+	// 防御性边界修正：确保切片范围合法
+	if preStart > totalLen {
+		preStart = totalLen
+	}
+	if postEnd < preStart {
+		postEnd = preStart
 	}
 
 	// 截取上下文

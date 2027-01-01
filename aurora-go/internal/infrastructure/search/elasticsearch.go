@@ -1,4 +1,4 @@
-﻿package search
+package search
 
 import (
 	"bytes"
@@ -307,6 +307,78 @@ func (c *ESClient) doRequest(ctx context.Context, method, path string, body io.R
 	return c.httpClient.Do(req)
 }
 
+// ArticleIndexMapping 返回文章索引 mapping（ik_max_word 分词 + 搜索 ik_smart）
+func ArticleIndexMapping() map[string]interface{} {
+	return map[string]interface{}{
+		"mappings": map[string]interface{}{
+			"properties": map[string]interface{}{
+				"id": map[string]interface{}{
+					"type":  "integer",
+					"store": true,
+				},
+				"articleTitle": map[string]interface{}{
+					"type":            "text",
+					"analyzer":        "ik_max_word",
+					"search_analyzer": "ik_smart",
+					"store":           true,
+				},
+				"articleContent": map[string]interface{}{
+					"type":            "text",
+					"analyzer":        "ik_max_word",
+					"search_analyzer": "ik_smart",
+					"store":           true,
+				},
+				"isDelete": map[string]interface{}{
+					"type":  "integer",
+					"store": true,
+				},
+				"status": map[string]interface{}{
+					"type":  "integer",
+					"store": true,
+				},
+			},
+		},
+	}
+}
+
+// DeleteDocumentsNotIn 删除索引中不在 keepIDs 内的陈旧文档（用于全量同步后清理，不删除/重建索引）
+func (c *ESClient) DeleteDocumentsNotIn(ctx context.Context, indexName string, keepIDs []string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var query map[string]interface{}
+	if len(keepIDs) == 0 {
+		query = map[string]interface{}{
+			"query": map[string]interface{}{"match_all": map[string]interface{}{}},
+		}
+	} else {
+		query = map[string]interface{}{
+			"query": map[string]interface{}{
+				"bool": map[string]interface{}{
+					"must_not": []interface{}{
+						map[string]interface{}{"ids": map[string]interface{}{"values": keepIDs}},
+					},
+				},
+			},
+		}
+	}
+	body, err := json.Marshal(query)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("%s/_delete_by_query?refresh=true&conflicts=proceed", indexName)
+	resp, err := c.doRequest(ctx, http.MethodPost, path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("delete stale docs failed: status=%d body=%s", resp.StatusCode, string(bodyBytes))
+	}
+	return nil
+}
+
 // GetFullIndexName 获取完整索引名（含前缀）
 func (c *ESClient) GetFullIndexName(name string) string {
 	if c.indexPrefix == "" {
@@ -319,23 +391,23 @@ func (c *ESClient) GetFullIndexName(name string) string {
 
 // ESSearchRequest ES搜索请求体
 type ESSearchRequest struct {
-	From           int                    `json:"from,omitempty"`
-	Size           int                    `json:"size,omitempty"`
-	Sort           []interface{}          `json:"sort,omitempty"`
-	Query          map[string]interface{} `json:"query,omitempty"`
-	Highlight      *ESSearchHighlight     `json:"highlight,omitempty"`
-	Source         *ESSourceFilter        `json:"_source,omitempty"`
-	Aggregations   map[string]interface{} `json:"aggs,omitempty"`
-	Suggest        map[string]interface{} `json:"suggest,omitempty"`
+	From         int                    `json:"from,omitempty"`
+	Size         int                    `json:"size,omitempty"`
+	Sort         []interface{}          `json:"sort,omitempty"`
+	Query        map[string]interface{} `json:"query,omitempty"`
+	Highlight    *ESSearchHighlight     `json:"highlight,omitempty"`
+	Source       *ESSourceFilter        `json:"_source,omitempty"`
+	Aggregations map[string]interface{} `json:"aggs,omitempty"`
+	Suggest      map[string]interface{} `json:"suggest,omitempty"`
 }
 
 // ESSearchHighlight 高亮配置
 type ESSearchHighlight struct {
-	PreTags       []string             `json:"pre_tags"`
-	PostTags      []string             `json:"post_tags"`
-	Fields        map[string]interface{} `json:"fields"`
-	FragmentSize  int                  `json:"fragment_size,omitempty"`   // 默认100
-	NumberOfFragments int               `json:"number_of_fragments"`      // 默认1
+	PreTags           []string               `json:"pre_tags"`
+	PostTags          []string               `json:"post_tags"`
+	Fields            map[string]interface{} `json:"fields"`
+	FragmentSize      int                    `json:"fragment_size,omitempty"` // 默认100
+	NumberOfFragments int                    `json:"number_of_fragments"`     // 默认1
 }
 
 // ESSourceFilter 返回字段过滤
@@ -346,36 +418,36 @@ type ESSourceFilter struct {
 
 // ESSearchResponse ES搜索响应
 type ESSearchResponse struct {
-	Took     int                      `json:"took"`
-	TimedOut bool                     `json:"timed_out"`
-	Hits     ESSearchHits             `json:"hits"`
+	Took     int          `json:"took"`
+	TimedOut bool         `json:"timed_out"`
+	Hits     ESSearchHits `json:"hits"`
 }
 
 // ESSearchHits 搜索命中结果
 type ESSearchHits struct {
-	Total ESSearchTotal `json:"total"`
-	MaxScore float64    `json:"max_score"`
-	Hits   []ESSearchHit `json:"hits"`
+	Total    ESSearchTotal `json:"total"`
+	MaxScore float64       `json:"max_score"`
+	Hits     []ESSearchHit `json:"hits"`
 }
 
 // ESSearchTotal 总数信息
 type ESSearchTotal struct {
-	Value    int64 `json:"value"`
+	Value    int64  `json:"value"`
 	Relation string `json:"relation"` // "eq" = exact, "gte" = approximate
 }
 
 // ESSearchHit 单条命中记录
 type ESSearchHit struct {
-	ID         string                 `json:"_id"`
-	Score      float64                `json:"_score"`
-	Source     json.RawMessage        `json:"_source"`
-	Highlights map[string][]string    `json:"highlight"`
+	ID         string              `json:"_id"`
+	Score      float64             `json:"_score"`
+	Source     json.RawMessage     `json:"_source"`
+	Highlights map[string][]string `json:"highlight"`
 }
 
 // ESHealthResponse 集群健康状态响应
 type ESHealthResponse struct {
-	ClusterName string `json:"cluster_name"`
-	Status      string `json:"status"`      // green/yellow/red
-	NumberOfNodes int  `json:"number_of_nodes"`
-	NumberOfDataNodes int `json:"number_of_data_nodes"`
+	ClusterName       string `json:"cluster_name"`
+	Status            string `json:"status"` // green/yellow/red
+	NumberOfNodes     int    `json:"number_of_nodes"`
+	NumberOfDataNodes int    `json:"number_of_data_nodes"`
 }

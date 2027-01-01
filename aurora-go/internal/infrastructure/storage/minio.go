@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"path/filepath"
@@ -18,7 +19,7 @@ import (
 
 var MinIOClient *minio.Client
 var minIOEndpoint string // 内部endpoint（用于SDK连接）
-var externalURL   string // 外部访问端点（用于生成公开访问URL）
+var externalURL string   // 外部访问端点（用于生成公开访问URL）
 
 // InitMinIO 初始化 MinIO 客户端连接
 func InitMinIO(cfg *config.MinIOConfig) error {
@@ -98,6 +99,36 @@ func UploadBytes(ctx context.Context, objectName string, data []byte, size int64
 		return "", err
 	}
 	return GetObjectURL(bucketName, objectName), nil
+}
+
+// UploadReader 流式上传到 MinIO（避免将大文件整体读入内存）
+func UploadReader(ctx context.Context, objectName string, reader io.Reader, size int64, contentType string, bucketName string) (string, error) {
+	if MinIOClient == nil {
+		return "", fmt.Errorf("minio client not initialized")
+	}
+	_, err := MinIOClient.PutObject(ctx, bucketName, objectName, reader, size, minio.PutObjectOptions{
+		ContentType: contentType,
+	})
+	if err != nil {
+		return "", err
+	}
+	return GetObjectURL(bucketName, objectName), nil
+}
+
+// ExistsObject 检查对象存储中对象是否已存在
+func ExistsObject(ctx context.Context, bucketName, objectName string) (bool, error) {
+	if MinIOClient == nil {
+		return false, nil
+	}
+	_, err := MinIOClient.StatObject(ctx, bucketName, objectName, minio.StatObjectOptions{})
+	if err != nil {
+		resp := minio.ToErrorResponse(err)
+		if resp.Code == "NoSuchKey" || resp.StatusCode == 404 {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // DeleteFile 从 MinIO 删除文件

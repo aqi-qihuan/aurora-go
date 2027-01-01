@@ -65,7 +65,7 @@ func (s *CommentService) CreateComment(ctx context.Context, userID uint, vo vo.C
 	// 读取网站配置（对标Java: WebsiteConfigDTO websiteConfig = auroraInfoService.getWebsiteConfig()）
 	var configModel model.WebsiteConfig
 	s.db.WithContext(ctx).First(&configModel, 1) // 明确指定ID=1
-	
+
 	// 解析JSON配置（对标Java: JSON.parseObject(config.getConfig(), WebsiteConfigDTO.class)）
 	websiteConfig := &dto.WebsiteConfigDTO{}
 	if configModel.Config != "" {
@@ -73,7 +73,7 @@ func (s *CommentService) CreateComment(ctx context.Context, userID uint, vo vo.C
 			slog.Warn("解析评论审核配置失败，默认不审核", "error", err)
 		}
 	}
-	
+
 	// 判断是否需要审核（对标Java: isCommentReview == TRUE ? FALSE : TRUE）
 	isReview := int8(1) // 默认通过
 	if websiteConfig.IsCommentReview != nil && *websiteConfig.IsCommentReview == 1 {
@@ -94,14 +94,17 @@ func (s *CommentService) CreateComment(ctx context.Context, userID uint, vo vo.C
 			IsReview:       isReview,
 			TopicID:        nil,
 		}
-		
+
 		// 设置关联ID (统一使用 topic_id)
 		// 二级回复时，从父评论继承 topicId（对标Java: 回复的topicId与父评论一致）
 		if vo.ParentID > 0 {
 			var parentComment model.Comment
-			if err := tx.Select("id", "type", "topic_id").First(&parentComment, vo.ParentID).Error; err == nil {
-				comment.Type = parentComment.Type      // 继承父评论类型
+			if err := tx.Select("id", "type", "topic_id", "user_id").First(&parentComment, vo.ParentID).Error; err == nil {
+				comment.Type = parentComment.Type       // 继承父评论类型
 				comment.TopicID = parentComment.TopicID // 继承父评论 topicId
+				// 被回复用户由服务端从父评论推导，忽略客户端传入的 ReplyUserID，防止伪造 @ 提醒骚扰任意用户
+				replyUserID := parentComment.UserID
+				comment.ReplyUserID = &replyUserID
 				slog.Info("二级回复：从父评论继承 topicId", "parent_id", vo.ParentID, "topic_id", parentComment.TopicID, "type", parentComment.Type)
 			} else {
 				slog.Warn("查询父评论失败", "parent_id", vo.ParentID, "error", err)
@@ -146,11 +149,43 @@ func (s *CommentService) CreateComment(ctx context.Context, userID uint, vo vo.C
 			case 2: // 留言板评论
 				// 留言板不需要 topicId，保持为 nil
 			}
-		}
 
-		// 回复时记录被回复用户
-		if vo.ParentID > 0 && vo.ReplyUserID != nil {
-			comment.ReplyUserID = vo.ReplyUserID
+			// 顶级评论校验目标实体存在，避免评论挂到不存在的文章/说说/友链
+			switch vo.Type {
+			case 1:
+				if comment.TopicID == nil || *comment.TopicID == 0 {
+					return errors.ErrInvalidParams.WithMsg("文章ID不能为空")
+				}
+				var count int64
+				if err := tx.Model(&model.Article{}).Where("id = ? AND is_delete = 0", *comment.TopicID).Count(&count).Error; err != nil {
+					return fmt.Errorf("校验文章失败: %w", err)
+				}
+				if count == 0 {
+					return errors.ErrInvalidParams.WithMsg("评论的文章不存在或已删除")
+				}
+			case 5:
+				if comment.TopicID == nil || *comment.TopicID == 0 {
+					return errors.ErrInvalidParams.WithMsg("说说ID不能为空")
+				}
+				var count int64
+				if err := tx.Model(&model.Talk{}).Where("id = ?", *comment.TopicID).Count(&count).Error; err != nil {
+					return fmt.Errorf("校验说说失败: %w", err)
+				}
+				if count == 0 {
+					return errors.ErrInvalidParams.WithMsg("评论的说说不存在")
+				}
+			case 4:
+				if comment.TopicID == nil || *comment.TopicID == 0 {
+					return errors.ErrInvalidParams.WithMsg("友链ID不能为空")
+				}
+				var count int64
+				if err := tx.Model(&model.FriendLink{}).Where("id = ?", *comment.TopicID).Count(&count).Error; err != nil {
+					return fmt.Errorf("校验友链失败: %w", err)
+				}
+				if count == 0 {
+					return errors.ErrInvalidParams.WithMsg("评论的友链不存在")
+				}
+			}
 		}
 
 		if err := tx.Create(&comment).Error; err != nil {
@@ -169,6 +204,7 @@ func (s *CommentService) CreateComment(ctx context.Context, userID uint, vo vo.C
 	// 发送评论通知 (对标Java: CompletableFuture.runAsync(() -> notice(comment, fromNickname)))
 	// 在事务外异步发送, 避免阻塞主流程（带 recover 防止 goroutine panic 导致进程崩溃）
 	if err == nil {
+		invalidateAdminDashboardCache(ctx)
 		util.SafeGoAsync(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -762,6 +798,7 @@ func (s *CommentService) ReviewComment(ctx context.Context, id uint, isReview in
 	if isReview == 0 {
 		action = "拒绝"
 	}
+	invalidateAdminDashboardCache(ctx)
 	slog.Info("评论审核完成", "comment_id", id, "action", action)
 	return nil
 }
@@ -782,7 +819,7 @@ func (s *CommentService) LikeComment(ctx context.Context, id uint, userID uint) 
 func (s *CommentService) DeleteComment(ctx context.Context, id uint) error {
 	var comment model.Comment
 
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.First(&comment, id).Error; err != nil {
 			return errors.ErrCommentNotFound
 		}
@@ -790,7 +827,7 @@ func (s *CommentService) DeleteComment(ctx context.Context, id uint) error {
 		// 级联删除子评论 (parentId=id 的所有回复)
 		var childCount int64
 		tx.Model(&model.Comment{}).Where("parent_id = ?", id).Count(&childCount)
-		
+
 		if childCount > 0 {
 			tx.Where("parent_id = ?", id).Delete(&model.Comment{})
 		}
@@ -810,6 +847,10 @@ func (s *CommentService) DeleteComment(ctx context.Context, id uint) error {
 		)
 		return nil
 	})
+	if err == nil {
+		invalidateAdminDashboardCache(ctx)
+	}
+	return err
 }
 
 // BatchReviewComments 批量审核评论
@@ -823,6 +864,7 @@ func (s *CommentService) BatchReviewComments(ctx context.Context, ids []uint, is
 		return fmt.Errorf("批量审核评论失败: %w", result.Error)
 	}
 
+	invalidateAdminDashboardCache(ctx)
 	slog.Info("批量审核评论", "count", result.RowsAffected, "status", isReview)
 	return nil
 }
@@ -890,10 +932,16 @@ func (s *CommentService) GetCommentStats(ctx context.Context) (*CommentStats, er
 			defer func() {
 				if r := recover(); r != nil {
 					slog.Error("评论统计 goroutine panic recovered", "key", key, "panic", r)
-					ch <- struct{ key string; val int64 }{key, 0}
+					ch <- struct {
+						key string
+						val int64
+					}{key, 0}
 				}
 			}()
-			ch <- struct{ key string; val int64 }{key, fn()}
+			ch <- struct {
+				key string
+				val int64
+			}{key, fn()}
 		}()
 	}
 	sendStat("total", func() int64 { return s.countAll(ctx) })
@@ -905,11 +953,16 @@ func (s *CommentService) GetCommentStats(ctx context.Context) (*CommentStats, er
 	for i := 0; i < 5; i++ {
 		r := <-ch
 		switch r.key {
-		case "total": stats.Total = r.val
-		case "article": stats.Article = r.val
-		case "talk": stats.Talk = r.val
-		case "pending": stats.Pending = r.val
-		case "approved": stats.Approved = r.val
+		case "total":
+			stats.Total = r.val
+		case "article":
+			stats.Article = r.val
+		case "talk":
+			stats.Talk = r.val
+		case "pending":
+			stats.Pending = r.val
+		case "approved":
+			stats.Approved = r.val
 		}
 	}
 
@@ -1044,12 +1097,18 @@ func (s *CommentService) countByReview(ctx context.Context, review int8) int64 {
 
 func commentTypeStr(t int8) string {
 	switch t {
-	case 1: return "文章"
-	case 2: return "留言板"
-	case 3: return "关于页"
-	case 4: return "友链"
-	case 5: return "说说"
-	default: return "其他"
+	case 1:
+		return "文章"
+	case 2:
+		return "留言板"
+	case 3:
+		return "关于页"
+	case 4:
+		return "友链"
+	case 5:
+		return "说说"
+	default:
+		return "其他"
 	}
 }
 

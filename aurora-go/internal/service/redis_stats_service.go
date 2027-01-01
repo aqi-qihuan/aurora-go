@@ -30,10 +30,10 @@ func (s *RedisStatsService) IncrementArticleView(ctx context.Context, articleID 
 	if err := s.rdb.ZIncrBy(ctx, constant.ArticleViewsRanking, 1, fmt.Sprintf("%d", articleID)).Err(); err != nil {
 		return fmt.Errorf("增加文章浏览量失败: %w", err)
 	}
-	
+
 	// 2. 更新总浏览量
 	s.rdb.Incr(ctx, constant.BlogViewsCount)
-	
+
 	return nil
 }
 
@@ -124,18 +124,18 @@ func (s *RedisStatsService) SyncArticleViewsToDB(ctx context.Context, updateDB f
 	if err != nil {
 		return fmt.Errorf("获取浏览量失败: %w", err)
 	}
-	
+
 	for _, item := range items {
 		var articleID uint
 		fmt.Sscanf(item.Member.(string), "%d", &articleID)
-		
+
 		if articleID > 0 && item.Score > 0 {
 			if err := updateDB(articleID, uint64(item.Score)); err != nil {
 				slog.Error("同步文章浏览量到DB失败", "article_id", articleID, "error", err)
 			}
 		}
 	}
-	
+
 	return nil
 }
 
@@ -144,20 +144,20 @@ func (s *RedisStatsService) SyncArticleViewsToDB(ctx context.Context, updateDB f
 // LikeArticle 点赞文章
 func (s *RedisStatsService) LikeArticle(ctx context.Context, articleID uint, userID uint) error {
 	key := fmt.Sprintf("article:likes:%d", articleID)
-	
+
 	// 使用 Set 存储点赞用户，避免重复点赞
 	added, err := s.rdb.SAdd(ctx, key, userID).Result()
 	if err != nil {
 		return fmt.Errorf("点赞失败: %w", err)
 	}
-	
+
 	if added == 0 {
 		return fmt.Errorf("已经点赞过")
 	}
-	
+
 	// 设置过期时间
 	s.rdb.Expire(ctx, key, 30*24*time.Hour)
-	
+
 	return nil
 }
 
@@ -337,16 +337,16 @@ func (s *RedisStatsService) RecordUniqueVisitor(ctx context.Context, ip string) 
 	// Java 版使用全局 Set: unique_visitor
 	// 定时任务每天凌晨0点读取后清空
 	key := constant.UniqueVisitor
-	
+
 	// 使用 Set 去重
 	_, err := s.rdb.SAdd(ctx, key, ip).Result()
 	if err != nil {
 		return err
 	}
-	
+
 	// 设置过期时间（3 天，防止内存泄漏）
 	s.rdb.Expire(ctx, key, 72*time.Hour)
-	
+
 	return nil
 }
 
@@ -355,16 +355,16 @@ func (s *RedisStatsService) RecordUniqueVisitor(ctx context.Context, ip string) 
 func (s *RedisStatsService) RecordUniqueVisitorByFingerprint(ctx context.Context, fingerprint string) error {
 	// Java 版使用全局 Set: unique_visitor（凌晨0点定时任务读取后清空）
 	key := constant.UniqueVisitor
-	
+
 	// 使用 Set 去重
 	_, err := s.rdb.SAdd(ctx, key, fingerprint).Result()
 	if err != nil {
 		return err
 	}
-	
+
 	// 设置过期时间（3天，防止内存泄漏）
 	s.rdb.Expire(ctx, key, 72*time.Hour)
-	
+
 	return nil
 }
 
@@ -383,7 +383,7 @@ func (s *RedisStatsService) MarkUniqueVisitor(ctx context.Context, md5Fingerprin
 	if err != nil {
 		return err
 	}
-	
+
 	// 设置过期时间（3天，防止内存泄漏）
 	s.rdb.Expire(ctx, constant.UniqueVisitor, 72*time.Hour)
 	return nil
@@ -414,13 +414,13 @@ func (s *RedisStatsService) RecordVisitorArea(ctx context.Context, area string) 
 	// 对标Java: redisService.hIncr(VISITOR_AREA, ipProvince, 1L)
 	// 使用全局累积key（无日期后缀），与读取端保持一致
 	key := constant.VisitorArea
-	
+
 	// 使用 Hash 统计各地域访问次数
 	_, err := s.rdb.HIncrBy(ctx, key, area, 1).Result()
 	if err != nil {
 		return err
 	}
-	
+
 	// 设置过期时间（30天，定期清理）
 	s.rdb.Expire(ctx, key, 30*24*time.Hour)
 	return nil
@@ -431,19 +431,19 @@ func (s *RedisStatsService) GetVisitorAreaStats(ctx context.Context, days int) (
 	// 对标Java: redisService.hGetAll(VISITOR_AREA)
 	// 直接从全局key读取，无需按日期聚合
 	key := constant.VisitorArea
-	
+
 	areaData, err := s.rdb.HGetAll(ctx, key).Result()
 	if err != nil {
 		return nil, err
 	}
-	
+
 	stats := make(map[string]int64)
 	for area, countStr := range areaData {
 		var count int64
 		fmt.Sscanf(countStr, "%d", &count)
 		stats[area] += count
 	}
-	
+
 	return stats, nil
 }
 
@@ -467,14 +467,26 @@ func (s *RedisStatsService) CacheGet(ctx context.Context, key string, dest inter
 	return json.Unmarshal(data, dest)
 }
 
-// CacheDelete 删除缓存
+// CacheDelete 删除匹配 pattern 的缓存（使用 SCAN 迭代，避免 KEYS 阻塞 Redis）
 func (s *RedisStatsService) CacheDelete(ctx context.Context, pattern string) error {
-	keys, err := s.rdb.Keys(ctx, pattern).Result()
-	if err != nil {
-		return err
+	if s.rdb == nil {
+		return nil
 	}
-	if len(keys) > 0 {
-		return s.rdb.Del(ctx, keys...).Err()
+	var cursor uint64
+	for {
+		keys, nextCursor, err := s.rdb.Scan(ctx, cursor, pattern, 100).Result()
+		if err != nil {
+			return err
+		}
+		if len(keys) > 0 {
+			if err := s.rdb.Del(ctx, keys...).Err(); err != nil {
+				return err
+			}
+		}
+		cursor = nextCursor
+		if cursor == 0 {
+			break
+		}
 	}
 	return nil
 }

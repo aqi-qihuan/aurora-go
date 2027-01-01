@@ -107,6 +107,7 @@ func (s *FriendLinkService) SaveOrUpdateFriendLink(ctx context.Context, linkVO v
 	if err := s.db.WithContext(ctx).Save(&link).Error; err != nil {
 		return fmt.Errorf("保存友链失败: %w", err)
 	}
+	invalidateHomeCaches(ctx)
 	return nil
 }
 
@@ -119,6 +120,7 @@ func (s *FriendLinkService) DeleteFriendLink(ctx context.Context, id uint) error
 	if result.RowsAffected == 0 {
 		return errors.ErrFriendLinkNotFound
 	}
+	invalidateHomeCaches(ctx)
 	slog.Info("删除友链", "id", id)
 	return nil
 }
@@ -132,6 +134,7 @@ func (s *FriendLinkService) DeleteFriendLinks(ctx context.Context, ids []uint) e
 	if result.Error != nil {
 		return fmt.Errorf("批量删除友链失败: %w", result.Error)
 	}
+	invalidateHomeCaches(ctx)
 	slog.Info("批量删除友链", "count", result.RowsAffected)
 	return nil
 }

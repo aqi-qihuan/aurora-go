@@ -44,6 +44,15 @@ func (s *PortfolioService) ListFeatured(ctx context.Context, limit int) ([]dto.P
 	if limit <= 0 || limit > 20 {
 		limit = 6
 	}
+	// 默认首页 6 条结果走 Redis 缓存（写操作/同步时 invalidateCache 主动失效）
+	if limit == 6 && s.rdb != nil {
+		if raw, err := s.rdb.Get(ctx, portfolioFeaturedKey).Bytes(); err == nil {
+			var cached []dto.PortfolioDTO
+			if json.Unmarshal(raw, &cached) == nil {
+				return cached, nil
+			}
+		}
+	}
 	var list []model.Portfolio
 	err := s.db.WithContext(ctx).
 		Where("is_visible = 1").
@@ -53,7 +62,15 @@ func (s *PortfolioService) ListFeatured(ctx context.Context, limit int) ([]dto.P
 	if err != nil {
 		return nil, fmt.Errorf("查询首页作品集失败: %w", err)
 	}
-	return toPortfolioDTOs(list), nil
+	result := toPortfolioDTOs(list)
+	if limit == 6 && s.rdb != nil {
+		if data, marshalErr := json.Marshal(result); marshalErr == nil {
+			if cacheErr := s.rdb.Set(ctx, portfolioFeaturedKey, data, 10*time.Minute).Err(); cacheErr != nil {
+				slog.Warn("写入首页作品集缓存失败", "error", cacheErr)
+			}
+		}
+	}
+	return result, nil
 }
 
 // ListAll 前台分页查询（仅可见）

@@ -38,6 +38,7 @@ func (s *CategoryService) CreateCategory(ctx context.Context, vo vo.CategoryVO) 
 		}
 		return nil, fmt.Errorf("创建分类失败: %w", err)
 	}
+	invalidateHomeCaches(ctx)
 
 	return &category, nil
 }
@@ -65,6 +66,7 @@ func (s *CategoryService) UpdateCategory(ctx context.Context, id uint, vo vo.Cat
 		}
 		return fmt.Errorf("更新分类失败: %w", result.Error)
 	}
+	invalidateHomeCaches(ctx)
 
 	return nil
 }
@@ -92,6 +94,7 @@ func (s *CategoryService) DeleteCategory(ctx context.Context, id uint) error {
 		if err := tx.Delete(&category).Error; err != nil {
 			return fmt.Errorf("删除分类失败: %w", err)
 		}
+		invalidateHomeCaches(ctx)
 
 		return nil
 	})
@@ -249,7 +252,7 @@ func (s *CategoryService) SearchCategories(ctx context.Context, keyword string) 
 // GetCategoryByID 根据ID获取分类详情
 func (s *CategoryService) GetCategoryByID(ctx context.Context, id uint) (*dto.CategoryDTO, error) {
 	var category model.Category
-	
+
 	err := s.db.WithContext(ctx).First(&category, id).Error
 	if err != nil {
 		if errors.IsStd(err, gorm.ErrRecordNotFound) {
@@ -259,8 +262,8 @@ func (s *CategoryService) GetCategoryByID(ctx context.Context, id uint) (*dto.Ca
 	}
 
 	return &dto.CategoryDTO{
-		ID:            category.ID,
-		CategoryName:  category.CategoryName,
-		ArticleCount:  0, // t_category 表没有 article_count 字段，需要动态统计
+		ID:           category.ID,
+		CategoryName: category.CategoryName,
+		ArticleCount: 0, // t_category 表没有 article_count 字段，需要动态统计
 	}, nil
 }

@@ -84,6 +84,7 @@ func (s *WebsiteConfigService) UpdateConfig(ctx context.Context, configVO vo.Web
 		slog.Info("已删除网站配置Redis缓存")
 	}
 
+	invalidateHomeCaches(ctx)
 	slog.Info("网站配置已更新", "json_length", len(string(configJSON)))
 	return nil
 }

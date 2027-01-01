@@ -24,8 +24,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/robfig/cron/v3"
 	"github.com/redis/go-redis/v9"
+	"github.com/robfig/cron/v3"
 
 	"github.com/aurora-go/aurora/internal/model"
 	"gorm.io/gorm"
@@ -33,14 +33,16 @@ import (
 
 // Scheduler 调度器核心管理器 (对标Java Quartz Scheduler)
 type Scheduler struct {
-	cron      *cron.Cron
-	db        *gorm.DB
-	rdb       *redis.Client // Redis客户端（任务需要）
-	jobMap    map[string]JobHandler   // invokeTarget → handler
-	entryIDs  map[string]cron.EntryID // jobName → cron.EntryID
-	mu        sync.RWMutex
-	running   bool
-	siteURL   string // 网站访问URL (用于百度SEO等需要生成URL的任务)
+	cron          *cron.Cron
+	db            *gorm.DB
+	rdb           *redis.Client           // Redis客户端（任务需要）
+	jobMap        map[string]JobHandler   // invokeTarget → handler
+	entryIDs      map[string]cron.EntryID // jobName → cron.EntryID
+	mu            sync.RWMutex
+	running       bool
+	siteURL       string   // 网站访问URL (用于百度SEO等需要生成URL的任务)
+	jobConcurrent sync.Map // jobName -> bool 是否允许并发执行
+	runningJobs   sync.Map // jobName -> struct{} 并发禁止时的运行中标记
 }
 
 // JobHandler 定时任务处理函数类型
@@ -112,8 +114,12 @@ func (s *Scheduler) InitFromDatabase() error {
 		return nil
 	}
 
-	// 注册每个任务
+	// 注册每个任务（仅注册运行中 status=1 的任务，暂停任务重启后保持暂停）
 	for _, job := range jobs {
+		if job.Status != 1 {
+			slog.Info("跳过暂停状态的定时任务", "id", job.ID, "name", job.JobName, "status", job.Status)
+			continue
+		}
 		if err := s.addJobToScheduler(job); err != nil {
 			slog.Error("注册定时任务失败", "job", job.JobName, "id", job.ID, "error", err)
 			continue
@@ -136,11 +142,22 @@ func (s *Scheduler) addJobToScheduler(job model.Job) error {
 	// 添加到 Cron 调度器
 	invokeTarget := job.InvokeTarget
 	jobName := job.JobName
+	s.jobConcurrent.Store(jobName, job.Concurrent != 0)
 	entryID, err := s.cron.AddFunc(job.CronExpression, func() {
 		handler := s.jobMap[invokeTarget]
-		if handler != nil {
-			s.executeJob(context.Background(), jobName, invokeTarget, handler)
+		if handler == nil {
+			return
 		}
+		// concurrent=0 时同一任务禁止重叠执行
+		concurrent, ok := s.jobConcurrent.Load(jobName)
+		if !ok || !concurrent.(bool) {
+			if _, loaded := s.runningJobs.LoadOrStore(jobName, struct{}{}); loaded {
+				slog.Warn("任务上一次执行尚未结束，跳过本次触发", "job", jobName)
+				return
+			}
+			defer s.runningJobs.Delete(jobName)
+		}
+		s.executeJob(context.Background(), jobName, invokeTarget, handler)
 	})
 	if err != nil {
 		return fmt.Errorf("添加任务到Cron失败: %w", err)

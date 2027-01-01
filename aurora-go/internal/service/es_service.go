@@ -8,6 +8,7 @@ import (
 	"log"
 	"time"
 
+	searchinfra "github.com/aurora-go/aurora/internal/infrastructure/search"
 	"github.com/elastic/go-elasticsearch/v8"
 	"github.com/elastic/go-elasticsearch/v8/esapi"
 )
@@ -83,37 +84,8 @@ func (s *ESService) InitArticleIndex(ctx context.Context) error {
 
 	log.Printf("📋 article 索引不存在，开始创建...")
 
-	// 定义索引 Mapping（对标 Java 配置）
-	mapping := map[string]interface{}{
-		"mappings": map[string]interface{}{
-			"properties": map[string]interface{}{
-				"id": map[string]interface{}{
-					"type":  "integer",
-					"store": true,
-				},
-				"articleTitle": map[string]interface{}{
-					"type":            "text",
-					"analyzer":        "ik_max_word",
-					"search_analyzer": "ik_smart",
-					"store":           true,
-				},
-				"articleContent": map[string]interface{}{
-					"type":            "text",
-					"analyzer":        "ik_max_word",
-					"search_analyzer": "ik_smart",
-					"store":           true,
-				},
-				"isDelete": map[string]interface{}{
-					"type":  "integer",
-					"store": true,
-				},
-				"status": map[string]interface{}{
-					"type":  "integer",
-					"store": true,
-				},
-			},
-		},
-	}
+	// 定义索引 Mapping（统一复用 search.ArticleIndexMapping，保证同步任务与初始化配置一致）
+	mapping := searchinfra.ArticleIndexMapping()
 
 	mappingJSON, err := json.Marshal(mapping)
 	if err != nil {
@@ -271,8 +243,8 @@ func (s *ESService) SearchArticles(ctx context.Context, keywords string, page, s
 				"fragment_size": 0, // 不截断，返回完整标题
 			},
 			"articleContent": map[string]interface{}{
-				"fragment_size":         50,
-				"number_of_fragments":   3, // 最多返回 3 个片段
+				"fragment_size":       50,
+				"number_of_fragments": 3, // 最多返回 3 个片段
 			},
 		},
 	}

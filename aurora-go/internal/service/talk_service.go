@@ -37,7 +37,7 @@ func (s *TalkService) SaveOrUpdateTalk(ctx context.Context, userID uint, talkVO 
 			return fmt.Errorf("说说不存在: %w", err)
 		}
 		log.Printf("[TalkService.SaveOrUpdateTalk] 执行更新: talkID=%d", talkVO.ID)
-		
+
 		// 更新：使用Updates()只更新非零值字段，对标Java MyBatis-Plus的saveOrUpdate行为
 		if err := s.db.WithContext(ctx).Model(&existTalk).Updates(map[string]interface{}{
 			"content": talkVO.Content,
@@ -64,6 +64,7 @@ func (s *TalkService) SaveOrUpdateTalk(ctx context.Context, userID uint, talkVO 
 		}
 		log.Printf("[TalkService.SaveOrUpdateTalk] 新增成功: newTalkID=%d", talk.ID)
 	}
+	invalidateHomeCaches(ctx)
 	return nil
 }
 
@@ -73,12 +74,13 @@ func (s *TalkService) DeleteTalks(ctx context.Context, ids []uint) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 先删除关联评论（topic_id + type=5表示说说评论）
 		tx.Where("topic_id IN ? AND type = ?", ids, 5).Delete(&model.Comment{})
-		
+
 		// 再删除说说本身
 		result := tx.Unscoped().Where("id IN ?", ids).Delete(&model.Talk{})
 		if result.Error != nil {
 			return fmt.Errorf("删除说说失败: %w", result.Error)
 		}
+		invalidateHomeCaches(ctx)
 		return nil
 	})
 }
@@ -93,7 +95,7 @@ func (s *TalkService) GetTalks(ctx context.Context, page dto.PageVO) (*dto.PageR
 		Content    string
 		Images     string
 		IsTop      int8
-		CreateTime time.Time `gorm:"column:create_time"`  // 直接使用 time.Time，让GORM自动转换
+		CreateTime time.Time `gorm:"column:create_time"` // 直接使用 time.Time，让GORM自动转换
 	}
 
 	var talks []TalkRow
@@ -136,7 +138,7 @@ func (s *TalkService) GetTalks(ctx context.Context, page dto.PageVO) (*dto.PageR
 			Content:    t.Content,
 			Images:     t.Images,
 			IsTop:      t.IsTop,
-			CreateTime: t.CreateTime,  // 直接使用，GORM已自动转换
+			CreateTime: t.CreateTime, // 直接使用，GORM已自动转换
 		}
 		// 解析images JSON为List<String>
 		if t.Images != "" {
@@ -183,7 +185,7 @@ func (s *TalkService) GetTalkByID(ctx context.Context, id uint) (*dto.TalkDTO, e
 		Content    string
 		Images     string
 		IsTop      int8
-		CreateTime time.Time `gorm:"column:create_time"`  // 直接使用 time.Time，让GORM自动转换
+		CreateTime time.Time `gorm:"column:create_time"` // 直接使用 time.Time，让GORM自动转换
 	}
 
 	var talk TalkRow
@@ -208,7 +210,7 @@ func (s *TalkService) GetTalkByID(ctx context.Context, id uint) (*dto.TalkDTO, e
 		Content:    talk.Content,
 		Images:     talk.Images,
 		IsTop:      talk.IsTop,
-		CreateTime: talk.CreateTime,  // 直接使用，GORM已自动转换
+		CreateTime: talk.CreateTime, // 直接使用，GORM已自动转换
 	}
 
 	// 解析images JSON
@@ -244,7 +246,7 @@ func (s *TalkService) ListAdminTalks(ctx context.Context, cond dto.ConditionVO, 
 		Images     string
 		IsTop      int8
 		Status     int8
-		CreateTime time.Time `gorm:"column:create_time"`  // 直接使用 time.Time，让GORM自动转换
+		CreateTime time.Time `gorm:"column:create_time"` // 直接使用 time.Time，让GORM自动转换
 	}
 
 	var talks []TalkRow
@@ -290,7 +292,7 @@ func (s *TalkService) ListAdminTalks(ctx context.Context, cond dto.ConditionVO, 
 			Images:     t.Images,
 			IsTop:      t.IsTop,
 			Status:     t.Status,
-			CreateTime: t.CreateTime,  // 直接使用，GORM已自动转换
+			CreateTime: t.CreateTime, // 直接使用，GORM已自动转换
 		}
 		// 解析images JSON
 		if t.Images != "" {
@@ -316,7 +318,7 @@ func (s *TalkService) GetAdminTalkByID(ctx context.Context, id uint) (*dto.TalkA
 		Images     string
 		IsTop      int8
 		Status     int8
-		CreateTime time.Time `gorm:"column:create_time"`  // 直接使用 time.Time，让GORM自动转换
+		CreateTime time.Time `gorm:"column:create_time"` // 直接使用 time.Time，让GORM自动转换
 	}
 
 	var talk TalkRow
@@ -342,7 +344,7 @@ func (s *TalkService) GetAdminTalkByID(ctx context.Context, id uint) (*dto.TalkA
 		Images:     talk.Images,
 		IsTop:      talk.IsTop,
 		Status:     talk.Status,
-		CreateTime: talk.CreateTime,  // 直接使用，GORM已自动转换
+		CreateTime: talk.CreateTime, // 直接使用，GORM已自动转换
 	}
 
 	// 解析images JSON
@@ -358,10 +360,10 @@ func (s *TalkService) parseTime(timeStr string) time.Time {
 	if timeStr == "" {
 		return time.Time{}
 	}
-	
+
 	// 调试日志：查看原始时间字符串
 	log.Printf("[parseTime] 原始时间字符串: '%s'", timeStr)
-	
+
 	// 尝试多种时间格式（优先匹配带毫秒的格式）
 	formats := []string{
 		"2006-01-02 15:04:05.000",  // MySQL datetime with milliseconds (优先)
@@ -369,20 +371,20 @@ func (s *TalkService) parseTime(timeStr string) time.Time {
 		"2006-01-02T15:04:05Z",     // ISO8601
 		"2006-01-02T15:04:05.000Z", // ISO8601 with milliseconds
 	}
-	
+
 	for _, format := range formats {
 		if t, err := time.Parse(format, timeStr); err == nil {
 			log.Printf("[parseTime] 成功解析，使用格式: %s", format)
 			return t
 		}
 	}
-	
+
 	// 如果都失败，尝试使用 time.ParseInLocation
 	if t, err := time.ParseInLocation("2006-01-02 15:04:05", timeStr, time.Local); err == nil {
 		log.Printf("[parseTime] 使用 ParseInLocation 成功")
 		return t
 	}
-	
+
 	// 如果还是失败，记录日志并返回零值
 	log.Printf("[parseTime] 解析失败! 原始字符串: '%s'", timeStr)
 	return time.Time{}

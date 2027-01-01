@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	stderrors "errors"
 	"fmt"
 	"log/slog"
@@ -66,14 +67,14 @@ func (s *ArticleService) CreateArticle(ctx context.Context, userID uint, vo vo.A
 		}
 
 		article = model.Article{
-			UserID:         userID,
-			CategoryID:     categoryID,
-			ArticleTitle:   vo.ArticleTitle,
-			ArticleContent: vo.ArticleContent,
-			ArticleCover:   vo.ArticleCover,
+			UserID:          userID,
+			CategoryID:      categoryID,
+			ArticleTitle:    vo.ArticleTitle,
+			ArticleContent:  vo.ArticleContent,
+			ArticleCover:    vo.ArticleCover,
 			ArticleAbstract: vo.ArticleAbstract, // 文章摘要
-			Type:           1, // 默认原创
-			Status:         1, // 默认公开
+			Type:            1,                  // 默认原创
+			Status:          1,                  // 默认公开
 		}
 
 		if vo.Type != 0 {
@@ -160,6 +161,10 @@ func (s *ArticleService) CreateArticle(ctx context.Context, userID uint, vo vo.A
 		return nil
 	})
 
+	if err == nil {
+		invalidateHomeCaches(ctx)
+	}
+
 	// 5. 发送订阅通知 (对标Java: rabbitTemplate.convertAndSend(SUBSCRIBE_EXCHANGE, articleId))
 	// 注意: 在事务外发送, 避免事务回滚时消息已发出
 	if err == nil && article.Status == 1 {
@@ -205,19 +210,19 @@ func (s *ArticleService) GetArticleByIDAdmin(ctx context.Context, id uint) (*dto
 		Pluck("t_tag.tag_name", &tagNames)
 
 	return &dto.ArticleAdminViewDTO{
-		ID:             article.ID,
-		ArticleTitle:   article.ArticleTitle,
+		ID:              article.ID,
+		ArticleTitle:    article.ArticleTitle,
 		ArticleAbstract: article.ArticleAbstract,
-		ArticleContent: article.ArticleContent,
-		ArticleCover:   article.ArticleCover,
-		CategoryName:   categoryName,
-		TagNames:       tagNames,
-		IsTop:          article.IsTop,
-		IsFeatured:     article.IsFeatured,
-		Status:         article.Status,
-		Type:           article.Type,
-		OriginalURL:    article.OriginalURL,
-		Password:       article.Password,
+		ArticleContent:  article.ArticleContent,
+		ArticleCover:    article.ArticleCover,
+		CategoryName:    categoryName,
+		TagNames:        tagNames,
+		IsTop:           article.IsTop,
+		IsFeatured:      article.IsFeatured,
+		Status:          article.Status,
+		Type:            article.Type,
+		OriginalURL:     article.OriginalURL,
+		Password:        article.Password,
 	}, nil
 }
 
@@ -605,6 +610,10 @@ func (s *ArticleService) UpdateArticle(ctx context.Context, vo vo.ArticleVO) (*m
 		return nil
 	})
 
+	if err == nil {
+		invalidateHomeCaches(ctx)
+	}
+
 	// 5. 发送订阅通知 (对标Java: rabbitTemplate.convertAndSend(SUBSCRIBE_EXCHANGE, articleId))
 	// 注意: 在事务外发送, 避免事务回滚时消息已发出
 	if err == nil && article.Status == 1 {
@@ -622,7 +631,7 @@ func (s *ArticleService) UpdateArticle(ctx context.Context, vo vo.ArticleVO) (*m
 
 // DeleteArticle 删除文章 (软删除, 事务处理)
 func (s *ArticleService) DeleteArticle(ctx context.Context, id uint) error {
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var article model.Article
 		if err := tx.First(&article, id).Error; err != nil {
 			return errors.ErrArticleNotFound
@@ -645,6 +654,10 @@ func (s *ArticleService) DeleteArticle(ctx context.Context, id uint) error {
 		slog.Info("文章已软删除", "article_id", id)
 		return nil
 	})
+	if err == nil {
+		invalidateHomeCaches(ctx)
+	}
+	return err
 }
 
 // BatchDeleteArticles 批量软删除文章（移入回收站）
@@ -658,6 +671,7 @@ func (s *ArticleService) BatchDeleteArticles(ctx context.Context, ids []uint) er
 		return fmt.Errorf("批量删除文章失败: %w", result.Error)
 	}
 
+	invalidateHomeCaches(ctx)
 	slog.Info("批量软删除文章完成", "count", result.RowsAffected, "ids", ids)
 	return nil
 }
@@ -671,7 +685,7 @@ func (s *ArticleService) DeleteArticlesPermanently(ctx context.Context, ids []ui
 	}
 
 	// 开启事务（对标Java @Transactional）
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 1. 先删除标签关联表 t_article_tag（对标Java articleTagMapper.delete）
 		if err := tx.Exec("DELETE FROM t_article_tag WHERE article_id IN ?", ids).Error; err != nil {
 			return fmt.Errorf("删除标签关联失败: %w", err)
@@ -686,6 +700,10 @@ func (s *ArticleService) DeleteArticlesPermanently(ctx context.Context, ids []ui
 		slog.Info("文章彻底删除成功", "count", result.RowsAffected, "ids", ids)
 		return nil
 	})
+	if err == nil {
+		invalidateHomeCaches(ctx)
+	}
+	return err
 }
 
 // ExportArticles 批量导出文章为 Markdown 文件（对标Java exportArticles）
@@ -715,7 +733,8 @@ func (s *ArticleService) ExportArticles(ctx context.Context, ids []uint) ([]stri
 		mdContent := fmt.Sprintf("# %s\n\n%s", article.ArticleTitle, article.ArticleContent)
 
 		// 上传到 MinIO（对标Java uploadStrategyContext.executeUploadStrategy）
-		objectName := fmt.Sprintf("aurora/export/%s.md", article.ArticleTitle)
+		// 使用 文章ID + 安全文件名，避免路径分隔符/../穿越与同名覆盖
+		objectName := fmt.Sprintf("aurora/export/%d-%s.md", article.ID, sanitizeExportFilename(article.ArticleTitle))
 
 		// 使用 FileService 的上传逻辑
 		if s.fileService != nil {
@@ -733,10 +752,12 @@ func (s *ArticleService) ExportArticles(ctx context.Context, ids []uint) ([]stri
 	slog.Info("文章批量导出完成", "total", len(ids), "success", len(urls))
 	return urls, nil
 }
+
 // 对标Java: List<Article> articles = deleteVO.getIds().stream()
-//                 .map(id -> Article.builder().id(id).isDelete(deleteVO.getIsDelete()).build())
-//                 .collect(Collectors.toList());
-//            this.updateBatchById(articles);
+//
+//	     .map(id -> Article.builder().id(id).isDelete(deleteVO.getIsDelete()).build())
+//	     .collect(Collectors.toList());
+//	this.updateBatchById(articles);
 func (s *ArticleService) UpdateArticleDelete(ctx context.Context, ids []uint, isDelete int8) error {
 	if len(ids) == 0 {
 		return errors.ErrInvalidParams.WithMsg("请选择要操作的文章")
@@ -756,6 +777,7 @@ func (s *ArticleService) UpdateArticleDelete(ctx context.Context, ids []uint, is
 	if isDelete == 1 {
 		action = "删除"
 	}
+	invalidateHomeCaches(ctx)
 	slog.Info("文章批量"+action+"成功", "count", result.RowsAffected, "is_delete", isDelete, "ids", ids)
 	return nil
 }
@@ -787,6 +809,7 @@ func (s *ArticleService) UpdateTopFeatured(ctx context.Context, vo vo.ArticleTop
 		return errors.ErrArticleNotFound
 	}
 
+	invalidateHomeCaches(ctx)
 	slog.Info("文章置顶推荐更新", "article_id", vo.ID,
 		"is_top", isTop, "is_featured", isFeatured)
 	return nil
@@ -802,7 +825,29 @@ func (s *ArticleService) VerifyPassword(ctx context.Context, id uint, password s
 	if err != nil || article.Status != 2 { // 非密码保护文章直接返回false
 		return false
 	}
-	return article.Password == password
+	return subtle.ConstantTimeCompare([]byte(article.Password), []byte(password)) == 1
+}
+
+// UpdateArticlePassword 仅更新文章访问密码与保护状态（避免全量 Save 覆盖正文/标题）
+func (s *ArticleService) UpdateArticlePassword(ctx context.Context, id uint, password string) error {
+	password = strings.TrimSpace(password)
+	updates := map[string]interface{}{}
+	if password == "" {
+		updates["password"] = ""
+		updates["status"] = 1
+	} else {
+		updates["password"] = password
+		updates["status"] = 2
+	}
+	result := s.db.WithContext(ctx).Model(&model.Article{}).Where("id = ?", id).Updates(updates)
+	if result.Error != nil {
+		return fmt.Errorf("更新文章密码失败: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return errors.ErrArticleNotFound
+	}
+	invalidateHomeCaches(ctx)
+	return nil
 }
 
 // GetArchives 获取文章归档 (按年月分组, 对标Java listArchives)
@@ -1129,7 +1174,7 @@ func (s *ArticleService) convertESSearchResultsFromMap(ctx context.Context, esRe
 
 	// 构建 ID -> (Article, highlight) 映射
 	type articleWithHighlight struct {
-		article *model.Article
+		article          *model.Article
 		highlightTitle   string
 		highlightContent string
 	}
@@ -1415,6 +1460,30 @@ func buildArticleExcerpt(a *model.Article, maxRunes int) string {
 		return excerptFromText(abstract, maxRunes)
 	}
 	return excerptFromText(a.ArticleContent, maxRunes)
+}
+
+// sanitizeExportFilename 清理导出文件名中的路径分隔符、控制字符与首尾点号，限制长度
+func sanitizeExportFilename(name string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		switch {
+		case r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|':
+			b.WriteRune('_')
+		case r < 32 || r == 127:
+			// 跳过控制字符
+		default:
+			b.WriteRune(r)
+		}
+	}
+	safe := strings.Trim(b.String(), ". _")
+	if safe == "" {
+		safe = "article"
+	}
+	runes := []rune(safe)
+	if len(runes) > 80 {
+		safe = string(runes[:80])
+	}
+	return safe
 }
 
 // getCategoryID 安全获取分类ID（处理指针类型）

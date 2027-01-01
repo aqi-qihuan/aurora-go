@@ -97,3 +97,31 @@ func TestNormalizeCommentContent(t *testing.T) {
 		t.Errorf("XSS payload 未清洗: %q err=%v", xss, err)
 	}
 }
+
+func TestSanitizeExportFilename(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"空白回退", "   ", "article"},
+		{"路径穿越清理", "../../etc/passwd", "etc_passwd"},
+		{"普通中文标题", "Aurora 博客/介绍", "Aurora 博客_介绍"},
+		{"首尾点号清理", "..标题..", "标题"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := sanitizeExportFilename(tt.in)
+			if got != tt.want {
+				t.Errorf("sanitizeExportFilename(%q)=%q want %q", tt.in, got, tt.want)
+			}
+			if strings.ContainsAny(got, "/\\:") {
+				t.Errorf("清理后仍含非法路径字符: %q", got)
+			}
+		})
+	}
+	long := strings.Repeat("字", 200)
+	if got := sanitizeExportFilename(long); len([]rune(got)) > 80 {
+		t.Errorf("文件名未限制长度: runes=%d", len([]rune(got)))
+	}
+}

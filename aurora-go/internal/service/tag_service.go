@@ -38,6 +38,7 @@ func (s *TagService) CreateTag(ctx context.Context, vo vo.TagVO) (*model.Tag, er
 		}
 		return nil, fmt.Errorf("创建标签失败: %w", err)
 	}
+	invalidateHomeCaches(ctx)
 
 	return &tag, nil
 }
@@ -64,6 +65,7 @@ func (s *TagService) UpdateTag(ctx context.Context, id uint, vo vo.TagVO) error 
 		}
 		return fmt.Errorf("更新标签失败: %w", result.Error)
 	}
+	invalidateHomeCaches(ctx)
 	return nil
 }
 
@@ -82,6 +84,7 @@ func (s *TagService) DeleteTag(ctx context.Context, id uint) error {
 		if err := tx.Delete(&tag).Error; err != nil {
 			return fmt.Errorf("删除标签失败: %w", err)
 		}
+		invalidateHomeCaches(ctx)
 		return nil
 	})
 }

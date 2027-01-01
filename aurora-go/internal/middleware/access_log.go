@@ -2,8 +2,10 @@ package middleware
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	"github.com/aurora-go/aurora/internal/dto"
@@ -23,90 +25,90 @@ type OptLogMeta struct {
 // Key: "METHOD /api/admin/..." (注意: 必须包含 /api 前缀，因为路由组定义为 api.Group)
 var OptLogRegistry = map[string]OptLogMeta{
 	// 网站配置
-	"PUT /api/admin/website/config":     {Module: "aurora信息", Type: "修改", Desc: "更新网站配置"},
-	"PUT /api/admin/about":              {Module: "aurora信息", Type: "修改", Desc: "更新关于页面"},
-	"POST /api/admin/config/images":     {Module: "aurora信息", Type: "上传", Desc: "上传配置图片"},
+	"PUT /api/admin/website/config": {Module: "aurora信息", Type: "修改", Desc: "更新网站配置"},
+	"PUT /api/admin/about":          {Module: "aurora信息", Type: "修改", Desc: "更新关于页面"},
+	"POST /api/admin/config/images": {Module: "aurora信息", Type: "上传", Desc: "上传配置图片"},
 
 	// 文章管理
-	"POST /api/admin/articles":                {Module: "文章模块", Type: "新增", Desc: "发布文章"},
-	"PUT /api/admin/articles":                 {Module: "文章模块", Type: "修改", Desc: "修改文章"},
-	"PUT /api/admin/articles/topAndFeatured":  {Module: "文章模块", Type: "修改", Desc: "修改文章属性"},
-	"DELETE /api/admin/articles/delete":       {Module: "文章模块", Type: "删除", Desc: "彻底删除文章"},
-	"POST /api/admin/articles/images":         {Module: "文章模块", Type: "上传", Desc: "上传文章图片"},
-	"POST /api/admin/articles/import":         {Module: "文章模块", Type: "导入", Desc: "导入文章"},
-	"POST /api/admin/articles/export":         {Module: "文章模块", Type: "导出", Desc: "导出文章"},
+	"POST /api/admin/articles":               {Module: "文章模块", Type: "新增", Desc: "发布文章"},
+	"PUT /api/admin/articles":                {Module: "文章模块", Type: "修改", Desc: "修改文章"},
+	"PUT /api/admin/articles/topAndFeatured": {Module: "文章模块", Type: "修改", Desc: "修改文章属性"},
+	"DELETE /api/admin/articles/delete":      {Module: "文章模块", Type: "删除", Desc: "彻底删除文章"},
+	"POST /api/admin/articles/images":        {Module: "文章模块", Type: "上传", Desc: "上传文章图片"},
+	"POST /api/admin/articles/import":        {Module: "文章模块", Type: "导入", Desc: "导入文章"},
+	"POST /api/admin/articles/export":        {Module: "文章模块", Type: "导出", Desc: "导出文章"},
 
 	// 分类管理
-	"POST /api/admin/categories":              {Module: "分类管理", Type: "新增/修改", Desc: "保存分类"},
-	"DELETE /api/admin/categories":            {Module: "分类管理", Type: "删除", Desc: "删除分类"},
+	"POST /api/admin/categories":   {Module: "分类管理", Type: "新增/修改", Desc: "保存分类"},
+	"DELETE /api/admin/categories": {Module: "分类管理", Type: "删除", Desc: "删除分类"},
 
 	// 标签管理
-	"POST /api/admin/tags":                    {Module: "标签管理", Type: "新增/修改", Desc: "保存标签"},
-	"DELETE /api/admin/tags":                  {Module: "标签管理", Type: "删除", Desc: "删除标签"},
+	"POST /api/admin/tags":   {Module: "标签管理", Type: "新增/修改", Desc: "保存标签"},
+	"DELETE /api/admin/tags": {Module: "标签管理", Type: "删除", Desc: "删除标签"},
 
 	// 评论管理
-	"PUT /api/admin/comments/review":          {Module: "评论管理", Type: "修改", Desc: "审核评论"},
-	"DELETE /api/admin/comments":              {Module: "评论管理", Type: "删除", Desc: "删除评论"},
+	"PUT /api/admin/comments/review": {Module: "评论管理", Type: "修改", Desc: "审核评论"},
+	"DELETE /api/admin/comments":     {Module: "评论管理", Type: "删除", Desc: "删除评论"},
 
 	// 友链管理
-	"POST /api/admin/links":                   {Module: "友链管理", Type: "新增/修改", Desc: "保存友链"},
-	"PUT /api/admin/links":                    {Module: "友链管理", Type: "修改", Desc: "修改友链"},
-	"DELETE /api/admin/links":                 {Module: "友链管理", Type: "删除", Desc: "删除友链"},
+	"POST /api/admin/links":   {Module: "友链管理", Type: "新增/修改", Desc: "保存友链"},
+	"PUT /api/admin/links":    {Module: "友链管理", Type: "修改", Desc: "修改友链"},
+	"DELETE /api/admin/links": {Module: "友链管理", Type: "删除", Desc: "删除友链"},
 
 	// 说说管理
-	"POST /api/admin/talks":                   {Module: "说说模块", Type: "新增/修改", Desc: "发布说说"},
-	"POST /api/admin/talks/images":            {Module: "说说模块", Type: "上传", Desc: "上传说说图片"},
-	"DELETE /api/admin/talks":                 {Module: "说说模块", Type: "删除", Desc: "删除说说"},
+	"POST /api/admin/talks":        {Module: "说说模块", Type: "新增/修改", Desc: "发布说说"},
+	"POST /api/admin/talks/images": {Module: "说说模块", Type: "上传", Desc: "上传说说图片"},
+	"DELETE /api/admin/talks":      {Module: "说说模块", Type: "删除", Desc: "删除说说"},
 
 	// 相册管理
-	"POST /api/admin/photos/albums":           {Module: "相册管理", Type: "新增/修改", Desc: "保存相册"},
-	"POST /api/admin/photos/albums/upload":    {Module: "相册管理", Type: "上传", Desc: "上传相册封面"},
-	"DELETE /api/admin/photos/albums/:id":     {Module: "相册管理", Type: "删除", Desc: "删除相册"},
+	"POST /api/admin/photos/albums":        {Module: "相册管理", Type: "新增/修改", Desc: "保存相册"},
+	"POST /api/admin/photos/albums/upload": {Module: "相册管理", Type: "上传", Desc: "上传相册封面"},
+	"DELETE /api/admin/photos/albums/:id":  {Module: "相册管理", Type: "删除", Desc: "删除相册"},
 
 	// 照片管理
-	"POST /api/admin/photos/upload":           {Module: "照片管理", Type: "上传", Desc: "上传照片"},
-	"POST /api/admin/photos":                  {Module: "照片管理", Type: "保存", Desc: "保存照片信息"},
-	"PUT /api/admin/photos":                   {Module: "照片管理", Type: "修改", Desc: "修改照片信息"},
-	"PUT /api/admin/photos/album":             {Module: "照片管理", Type: "移动", Desc: "移动照片相册"},
-	"PUT /api/admin/photos/delete":            {Module: "照片管理", Type: "修改", Desc: "标记删除照片"},
-	"DELETE /api/admin/photos":                {Module: "照片管理", Type: "删除", Desc: "彻底删除照片"},
+	"POST /api/admin/photos/upload": {Module: "照片管理", Type: "上传", Desc: "上传照片"},
+	"POST /api/admin/photos":        {Module: "照片管理", Type: "保存", Desc: "保存照片信息"},
+	"PUT /api/admin/photos":         {Module: "照片管理", Type: "修改", Desc: "修改照片信息"},
+	"PUT /api/admin/photos/album":   {Module: "照片管理", Type: "移动", Desc: "移动照片相册"},
+	"PUT /api/admin/photos/delete":  {Module: "照片管理", Type: "修改", Desc: "标记删除照片"},
+	"DELETE /api/admin/photos":      {Module: "照片管理", Type: "删除", Desc: "彻底删除照片"},
 
 	// 用户管理
-	"PUT /api/admin/users/role":               {Module: "用户管理", Type: "修改", Desc: "修改用户角色"},
-	"PUT /api/admin/users/disable":            {Module: "用户管理", Type: "修改", Desc: "修改用户状态"},
-	"PUT /api/admin/users/password":           {Module: "用户管理", Type: "修改", Desc: "修改用户密码"},
-	"DELETE /api/admin/users/:id/online":      {Module: "用户管理", Type: "下线", Desc: "踢出用户"},
+	"PUT /api/admin/users/role":          {Module: "用户管理", Type: "修改", Desc: "修改用户角色"},
+	"PUT /api/admin/users/disable":       {Module: "用户管理", Type: "修改", Desc: "修改用户状态"},
+	"PUT /api/admin/users/password":      {Module: "用户管理", Type: "修改", Desc: "修改用户密码"},
+	"DELETE /api/admin/users/:id/online": {Module: "用户管理", Type: "下线", Desc: "踢出用户"},
 
 	// 角色管理
-	"POST /api/admin/role":                    {Module: "角色管理", Type: "新增/修改", Desc: "保存角色"},
-	"DELETE /api/admin/roles":                 {Module: "角色管理", Type: "删除", Desc: "删除角色"},
+	"POST /api/admin/role":    {Module: "角色管理", Type: "新增/修改", Desc: "保存角色"},
+	"DELETE /api/admin/roles": {Module: "角色管理", Type: "删除", Desc: "删除角色"},
 
 	// 资源管理
-	"POST /api/admin/resources":               {Module: "资源管理", Type: "新增/修改", Desc: "保存资源"},
-	"DELETE /api/admin/resources/:id":         {Module: "资源管理", Type: "删除", Desc: "删除资源"},
+	"POST /api/admin/resources":       {Module: "资源管理", Type: "新增/修改", Desc: "保存资源"},
+	"DELETE /api/admin/resources/:id": {Module: "资源管理", Type: "删除", Desc: "删除资源"},
 
 	// 菜单管理
-	"POST /api/admin/menus":                   {Module: "菜单管理", Type: "新增/修改", Desc: "保存菜单"},
-	"PUT /api/admin/menus/isHidden":           {Module: "菜单管理", Type: "修改", Desc: "修改菜单显隐"},
-	"DELETE /api/admin/menus/:id":             {Module: "菜单管理", Type: "删除", Desc: "删除菜单"},
+	"POST /api/admin/menus":         {Module: "菜单管理", Type: "新增/修改", Desc: "保存菜单"},
+	"PUT /api/admin/menus/isHidden": {Module: "菜单管理", Type: "修改", Desc: "修改菜单显隐"},
+	"DELETE /api/admin/menus/:id":   {Module: "菜单管理", Type: "删除", Desc: "删除菜单"},
 
 	// 定时任务管理
-	"POST /api/admin/jobs":                    {Module: "任务管理", Type: "新增/修改", Desc: "保存定时任务"},
-	"PUT /api/admin/jobs":                     {Module: "任务管理", Type: "修改", Desc: "修改定时任务"},
-	"DELETE /api/admin/jobs":                  {Module: "任务管理", Type: "删除", Desc: "删除定时任务"},
-	"PUT /api/admin/jobs/status":              {Module: "任务管理", Type: "修改", Desc: "修改任务状态"},
-	"PUT /api/admin/jobs/run":                 {Module: "任务管理", Type: "执行", Desc: "执行一次任务"},
-	"DELETE /api/admin/jobLogs":               {Module: "任务管理", Type: "删除", Desc: "删除调度日志"},
-	"DELETE /api/admin/jobLogs/clean":         {Module: "任务管理", Type: "清空", Desc: "清空调度日志"},
+	"POST /api/admin/jobs":            {Module: "任务管理", Type: "新增/修改", Desc: "保存定时任务"},
+	"PUT /api/admin/jobs":             {Module: "任务管理", Type: "修改", Desc: "修改定时任务"},
+	"DELETE /api/admin/jobs":          {Module: "任务管理", Type: "删除", Desc: "删除定时任务"},
+	"PUT /api/admin/jobs/status":      {Module: "任务管理", Type: "修改", Desc: "修改任务状态"},
+	"PUT /api/admin/jobs/run":         {Module: "任务管理", Type: "执行", Desc: "执行一次任务"},
+	"DELETE /api/admin/jobLogs":       {Module: "任务管理", Type: "删除", Desc: "删除调度日志"},
+	"DELETE /api/admin/jobLogs/clean": {Module: "任务管理", Type: "清空", Desc: "清空调度日志"},
 
 	// 系统日志
-	"DELETE /api/admin/operation/logs":        {Module: "系统日志", Type: "删除", Desc: "删除操作日志"},
-	"DELETE /api/admin/exception/logs":        {Module: "系统日志", Type: "删除", Desc: "删除异常日志"},
+	"DELETE /api/admin/operation/logs": {Module: "系统日志", Type: "删除", Desc: "删除操作日志"},
+	"DELETE /api/admin/exception/logs": {Module: "系统日志", Type: "删除", Desc: "删除异常日志"},
 
 	// 文件上传
-	"POST /api/admin/upload":                  {Module: "文件管理", Type: "上传", Desc: "上传文件"},
-	"POST /api/admin/upload/batch":            {Module: "文件管理", Type: "上传", Desc: "批量上传文件"},
-	"POST /api/admin/upload/image":            {Module: "文件管理", Type: "上传", Desc: "上传图片"},
+	"POST /api/admin/upload":       {Module: "文件管理", Type: "上传", Desc: "上传文件"},
+	"POST /api/admin/upload/batch": {Module: "文件管理", Type: "上传", Desc: "批量上传文件"},
+	"POST /api/admin/upload/image": {Module: "文件管理", Type: "上传", Desc: "上传图片"},
 }
 
 // AccessLog 操作日志中间件 (对标Java @OptLog AOP)
@@ -121,6 +123,7 @@ func AccessLog(registry *service.Registry, logger *slog.Logger) gin.HandlerFunc 
 			body, _ = io.ReadAll(c.Request.Body)
 			c.Request.Body = io.NopCloser(bytes.NewBuffer(body))
 		}
+		contentType := c.GetHeader("Content-Type")
 
 		c.Next()
 
@@ -147,10 +150,7 @@ func AccessLog(registry *service.Registry, logger *slog.Logger) gin.HandlerFunc 
 				!strings.HasPrefix(routeKey, "POST /api/admin/articles/images") &&
 				!strings.HasPrefix(routeKey, "POST /api/admin/photos/upload") &&
 				!strings.HasPrefix(routeKey, "POST /api/admin/upload") {
-				bodyStr = string(body)
-				if len(bodyStr) > 1000 {
-					bodyStr = bodyStr[:1000] + "...(truncated)"
-				}
+				bodyStr = sanitizeOperationBody(body, contentType)
 			}
 
 			// 1. 匹配路由元数据 (支持 QueryString 的模糊匹配)
@@ -222,4 +222,64 @@ func shouldSkipPath(path string) bool {
 		}
 	}
 	return false
+}
+
+// sanitizeOperationBody 脱敏并限制操作日志请求体长度（敏感字段置为 ***，最长保留 400 字符）
+func sanitizeOperationBody(body []byte, contentType string) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var parsed interface{}
+	if json.Unmarshal(body, &parsed) == nil {
+		redactSensitiveFields(parsed)
+		if redacted, err := json.Marshal(parsed); err == nil {
+			return truncateLogRunes(string(redacted), 400)
+		}
+	}
+	if strings.Contains(strings.ToLower(contentType), "x-www-form-urlencoded") {
+		if vals, err := url.ParseQuery(string(body)); err == nil {
+			for k := range vals {
+				if isSensitiveFieldKey(k) {
+					vals.Set(k, "***")
+				}
+			}
+			return truncateLogRunes(vals.Encode(), 400)
+		}
+	}
+	return truncateLogRunes(string(body), 400)
+}
+
+func redactSensitiveFields(v interface{}) {
+	switch m := v.(type) {
+	case map[string]interface{}:
+		for k, val := range m {
+			if isSensitiveFieldKey(k) {
+				m[k] = "***"
+			} else {
+				redactSensitiveFields(val)
+			}
+		}
+	case []interface{}:
+		for _, item := range m {
+			redactSensitiveFields(item)
+		}
+	}
+}
+
+func isSensitiveFieldKey(key string) bool {
+	lk := strings.ToLower(key)
+	for _, kw := range []string{"password", "passwd", "pwd", "token", "secret", "authorization", "captcha", "code"} {
+		if strings.Contains(lk, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func truncateLogRunes(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "...(truncated)"
 }

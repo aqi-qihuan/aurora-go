@@ -3,8 +3,8 @@ package service
 import (
 	"context"
 	"fmt"
-	"strings"
 	"log/slog"
+	"strings"
 
 	"github.com/aurora-go/aurora/internal/dto"
 	"github.com/aurora-go/aurora/internal/errors"
@@ -56,10 +56,11 @@ func (s *JobService) CreateJob(ctx context.Context, jobVO vo.JobVO) (*model.Job,
 
 	slog.Info("创建定时任务", "id", job.ID, "name", job.JobName, "cron", job.CronExpression)
 
-	// 注册到调度器（对标Java ScheduleUtil.createScheduleJob）
-	if err := s.scheduler.AddJob(job); err != nil {
-		slog.Error("注册任务到调度器失败", "id", job.ID, "error", err)
-		// 不返回错误，任务已保存到数据库，调度器注册失败不影响数据
+	// 仅运行中任务注册到调度器；默认暂停（status=0）任务在恢复时通过 ResumeJob 注册
+	if job.Status == 1 {
+		if err := s.scheduler.AddJob(job); err != nil {
+			slog.Error("注册任务到调度器失败", "id", job.ID, "error", err)
+		}
 	}
 
 	return &job, nil
@@ -86,13 +87,19 @@ func (s *JobService) UpdateJob(ctx context.Context, id uint, jobVO vo.JobVO) err
 		return err
 	}
 
-	// 更新调度器（对标Java updateSchedulerJob）
+	// 更新调度器（仅有 status=1 的运行中任务才注册，暂停任务保持不运行）
 	job.JobName = jobVO.JobName
 	job.JobGroup = jobVO.JobGroup
 	job.InvokeTarget = jobVO.InvokeTarget
 	job.CronExpression = jobVO.CronExpression
-	if err := s.scheduler.UpdateJob(job); err != nil {
-		slog.Error("更新调度器任务失败", "id", id, "error", err)
+	if job.Status == 1 {
+		if err := s.scheduler.UpdateJob(job); err != nil {
+			slog.Error("更新调度器任务失败", "id", id, "error", err)
+		}
+	} else {
+		if err := s.scheduler.RemoveJob(job.JobName); err != nil {
+			slog.Error("移除暂停任务失败", "id", id, "error", err)
+		}
 	}
 
 	return nil

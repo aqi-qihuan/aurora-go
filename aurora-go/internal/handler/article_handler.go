@@ -426,10 +426,8 @@ func (h *ArticleHandler) UpdateArticlePassword(c *gin.Context) {
 		bindParamError(c, err)
 		return
 	}
-	// 更新文章密码
-	articleVO := vo.ArticleVO{ID: uint(id), Password: body.Password}
-	_, err = h.svc.UpdateArticle(c.Request.Context(), articleVO)
-	if err != nil {
+	// 仅更新密码与保护状态，避免全量 UpdateArticle 覆盖标题/正文
+	if err := h.svc.UpdateArticlePassword(c.Request.Context(), uint(id), body.Password); err != nil {
 		util.ResponseError(c, err)
 		return
 	}
@@ -448,21 +446,21 @@ func (h *ArticleHandler) UpdateArticlePassword(c *gin.Context) {
 // @Router /api/articles/access [post]
 func (h *ArticleHandler) VerifyArticlePassword(c *gin.Context) {
 	var body struct {
-		ArticleID      string `json:"articleId"`      // 改为 string 类型，兼容前端传字符串或数字
+		ArticleID       string `json:"articleId"` // 改为 string 类型，兼容前端传字符串或数字
 		ArticlePassword string `json:"articlePassword"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		bindParamError(c, err)
 		return
 	}
-	
+
 	// 将 string 类型的 ArticleID 转换为 uint
 	articleID, err := strconv.ParseUint(body.ArticleID, 10, 64)
 	if err != nil || articleID == 0 {
 		util.ResponseError(c, errors.ErrInvalidParams.WithMsg("无效的文章ID"))
 		return
 	}
-	
+
 	verified := h.svc.VerifyPassword(c.Request.Context(), uint(articleID), body.ArticlePassword)
 	resp := map[string]interface{}{
 		"verified": verified,
@@ -665,7 +663,7 @@ func (h *ArticleHandler) ExportArticle(c *gin.Context) {
 		bindParamError(c, err)
 		return
 	}
-	
+
 	// 调用Service层导出Markdown文件
 	urls, err := h.svc.ExportArticles(c.Request.Context(), ids)
 	if err != nil {

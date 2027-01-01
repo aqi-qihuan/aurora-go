@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aurora-go/aurora/internal/config"
@@ -47,7 +48,6 @@ func (s *FileService) UploadSingle(ctx context.Context, file *multipart.FileHead
 	ext := strings.ToLower(filepath.Ext(file.Filename))
 	allowedExts := map[string]bool{
 		".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true,
-		".svg": true,
 		".mp4": true, ".avi": true, ".mov": true, // 视频
 		".mp3": true, ".wav": true, ".ogg": true, // 音频
 		".pdf": true, ".doc": true, ".docx": true, // 文档
@@ -66,7 +66,7 @@ func (s *FileService) UploadSingle(ctx context.Context, file *multipart.FileHead
 	// BUG-003：真实上传至 MinIO（失败时回退本地），返回可访问的完整 URL
 	randomStr, _ := util.GenerateRandomString(16)
 	filePath := fmt.Sprintf("aurora/uploads/%d_%s%s", time.Now().Unix(), randomStr, ext)
-	if err := s.uploadFile(ctx, src, filePath); err != nil {
+	if err := s.uploadFile(ctx, src, file.Size, filePath); err != nil {
 		return nil, fmt.Errorf("上传文件失败: %w", err)
 	}
 	url := s.getFileAccessURL(filePath)
@@ -97,28 +97,42 @@ func (s *FileService) UploadBatch(ctx context.Context, files []*multipart.FileHe
 	}
 
 	results := make([]dto.FileUploadDTO, len(files))
-	errCh := make(chan error, len(files))
-
+	var (
+		mu   sync.Mutex
+		wg   sync.WaitGroup
+		errs []error
+	)
+	// 并发上传（最多 3 个 worker），保持结果顺序与 inputs 对应
+	sem := make(chan struct{}, 3)
 	for i, f := range files {
-		result, err := s.UploadSingle(ctx, f)
-		if err != nil {
-			errCh <- err
-			continue
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, fh *multipart.FileHeader) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			result, err := s.UploadSingle(ctx, fh)
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+				return
+			}
+			results[idx] = *result
+		}(i, f)
+	}
+	wg.Wait()
+
+	successCount := 0
+	for _, r := range results {
+		if r.URL != "" {
+			successCount++
 		}
-		results[i] = *result
 	}
-
-	close(errCh)
-	var errs []error
-	for e := range errCh {
-		errs = append(errs, e)
-	}
-
-	if len(errs) > 0 && len(results) == 0 {
+	if len(errs) > 0 && successCount == 0 {
 		return nil, fmt.Errorf("%d个文件上传失败", len(errs))
 	}
 
-	slog.Info("批量上传完成", "total", len(files), "success", len(results))
+	slog.Info("批量上传完成", "total", len(files), "success", successCount)
 	return results, nil
 }
 
@@ -146,13 +160,17 @@ func (s *FileService) UploadMarkdownContent(ctx context.Context, objectName stri
 		return url, nil
 	}
 
-	// 回退到本地文件系统
-	dir := filepath.Dir(objectName)
+	// 回退到本地文件系统（限制相对路径，防止路径穿越）
+	cleanName := filepath.Clean(objectName)
+	if filepath.IsAbs(cleanName) || cleanName == "." || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("非法的文件路径")
+	}
+	dir := filepath.Dir(cleanName)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", fmt.Errorf("创建目录失败: %w", err)
 	}
 
-	if err := os.WriteFile(objectName, content, 0644); err != nil {
+	if err := os.WriteFile(cleanName, content, 0644); err != nil {
 		return "", fmt.Errorf("写入 Markdown 文件失败: %w", err)
 	}
 
@@ -191,7 +209,6 @@ func (s *FileService) UploadArticleImage(ctx context.Context, file *multipart.Fi
 	ext := strings.ToLower(filepath.Ext(file.Filename))
 	allowedExts := map[string]bool{
 		".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true,
-		".svg": true,
 	}
 	if !allowedExts[ext] {
 		return "", fmt.Errorf("不支持的图片类型: %s", ext)
@@ -212,7 +229,7 @@ func (s *FileService) UploadArticleImage(ctx context.Context, file *multipart.Fi
 	}
 	defer src.Close()
 
-	if err := s.uploadFile(ctx, src, articlePath); err != nil {
+	if err := s.uploadFile(ctx, src, file.Size, articlePath); err != nil {
 		return "", fmt.Errorf("上传图片失败: %w", err)
 	}
 
@@ -282,7 +299,6 @@ func (s *FileService) UploadTalkImage(ctx context.Context, file *multipart.FileH
 	ext := strings.ToLower(filepath.Ext(file.Filename))
 	allowedExts := map[string]bool{
 		".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true,
-		".svg": true,
 	}
 	if !allowedExts[ext] {
 		return "", fmt.Errorf("不支持的图片类型: %s", ext)
@@ -303,7 +319,7 @@ func (s *FileService) UploadTalkImage(ctx context.Context, file *multipart.FileH
 	}
 	defer src.Close()
 
-	if err := s.uploadFile(ctx, src, talkPath); err != nil {
+	if err := s.uploadFile(ctx, src, file.Size, talkPath); err != nil {
 		return "", fmt.Errorf("上传图片失败: %w", err)
 	}
 
@@ -333,15 +349,29 @@ func (s *FileService) UploadAvatar(ctx context.Context, file *multipart.FileHead
 		return "", fmt.Errorf("计算文件MD5失败: %w", err)
 	}
 
-	// 对标 Java FileUtil.getExtName() - 获取文件扩展名
-	ext := util.GetExtName(file.Filename)
+	// 头像安全校验：限制大小与图片类型（禁止 SVG 等可执行脚本载体）
+	const maxAvatarSize = 5 << 20 // 5MB
+	if file.Size > maxAvatarSize {
+		return "", fmt.Errorf("头像文件大小超过5MB限制")
+	}
+	ext := strings.ToLower(filepath.Ext(file.Filename))
+	allowedAvatarExts := map[string]bool{
+		".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true,
+	}
+	if !allowedAvatarExts[ext] {
+		return "", fmt.Errorf("不支持的图片类型: %s", ext)
+	}
 
 	// 对标 Java 版: 文件名 = MD5 + 扩展名 (实现去重)
 	fileName := md5Hash + ext
 	avatarPath := "aurora/avatar/" + fileName
 
-	// 对标 Java AbstractUploadStrategyImpl.exists() - 检查文件是否已存在
-	if !s.exists(avatarPath) {
+	// 检查对象存储/本地是否已存在（按 MD5 去重，避免重复上传）
+	exists, existsErr := s.exists(ctx, avatarPath)
+	if existsErr != nil {
+		slog.Warn("检查头像文件是否存在失败，继续上传", "path", avatarPath, "error", existsErr)
+	}
+	if !exists {
 		// 对标 Java upload(path, fileName, file.getInputStream()) - 重新打开文件流上传
 		src2, err := file.Open()
 		if err != nil {
@@ -349,7 +379,7 @@ func (s *FileService) UploadAvatar(ctx context.Context, file *multipart.FileHead
 		}
 		defer src2.Close()
 
-		if err := s.uploadFile(ctx, src2, avatarPath); err != nil {
+		if err := s.uploadFile(ctx, src2, file.Size, avatarPath); err != nil {
 			return "", fmt.Errorf("上传文件失败: %w", err)
 		}
 	}
@@ -368,52 +398,51 @@ func (s *FileService) UploadAvatar(ctx context.Context, file *multipart.FileHead
 	return fullURL, nil
 }
 
-// exists 检查文件是否已存在 (对标 Java AbstractUploadStrategyImpl.exists)
-func (s *FileService) exists(filePath string) bool {
+// exists 检查文件是否已存在（优先检查对象存储，回退本地文件）
+func (s *FileService) exists(ctx context.Context, filePath string) (bool, error) {
+	if storage.MinIOClient != nil && s.cfg.Endpoint != "" {
+		return storage.ExistsObject(ctx, s.cfg.Bucket, filePath)
+	}
 	_, err := os.Stat(filePath)
-	return err == nil
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
 }
 
-// uploadFile 上传文件（优先MinIO，回退本地）(对标 Java AbstractUploadStrategyImpl.upload)
-func (s *FileService) uploadFile(ctx context.Context, src io.Reader, filePath string) error {
-	// 优先尝试MinIO上传
+// uploadFile 流式上传文件（优先 MinIO，回退本地），避免将大文件整体读入内存
+func (s *FileService) uploadFile(ctx context.Context, src io.Reader, size int64, filePath string) error {
+	// 优先尝试 MinIO 流式上传
 	if storage.MinIOClient != nil && s.cfg.Endpoint != "" {
-		// 读取全部内容
-		data, err := io.ReadAll(src)
-		if err != nil {
-			return fmt.Errorf("读取文件内容失败: %w", err)
-		}
-
-		// 检测Content-Type
 		contentType := s.detectContentType(filePath)
-
-		// 上传到MinIO
-		_, err = storage.UploadBytes(ctx, filePath, data, int64(len(data)), contentType, s.cfg.Bucket)
-		if err != nil {
+		if _, err := storage.UploadReader(ctx, filePath, src, size, contentType, s.cfg.Bucket); err != nil {
 			slog.Warn("MinIO上传失败，回退本地存储", "path", filePath, "error", err)
+			// 流式读取失败后回退本地需要重置读取位置
+			if seeker, ok := src.(io.Seeker); ok {
+				_, _ = seeker.Seek(0, io.SeekStart)
+			}
 		} else {
 			slog.Debug("MinIO上传成功", "path", filePath)
 			return nil
 		}
 	}
 
-	// 回退到本地文件系统
+	// 回退到本地文件系统（流式写入）
 	dir := filepath.Dir(filePath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("创建目录失败: %w", err)
 	}
-
-	// 读取全部内容
-	data, err := io.ReadAll(src)
+	dst, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
-		return fmt.Errorf("读取文件内容失败: %w", err)
+		return fmt.Errorf("创建文件失败: %w", err)
 	}
-
-	// 写入文件
-	if err := os.WriteFile(filePath, data, 0644); err != nil {
+	defer dst.Close()
+	if _, err := io.Copy(dst, src); err != nil {
 		return fmt.Errorf("写入文件失败: %w", err)
 	}
-
 	return nil
 }
 
