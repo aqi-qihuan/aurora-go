@@ -4,7 +4,7 @@
       <Avatar :url="comment.avatar" />
       <div class="comment-item-body">
         <div class="comment-bubble">
-          <p class="comment-content" v-html="comment.commentContent.replaceAll('\n', '<br>')" />
+          <p class="comment-content">{{ comment.commentContent }}</p>
           <div class="comment-meta">
             <span class="comment-author">{{ comment.nickname }} · {{ time }}</span>
             <button @click="clickOnReply" class="reply-btn">

@@ -645,18 +645,19 @@ func (s *UserAuthService) SendVerificationCode(ctx context.Context, email string
 // 用于QQ/GitHub/WeChat等第三方OAuth登录
 //
 // 流程:
-//  1. 通过 openID + loginType 查找 UserAuth 记录
-//  2. 存在 → 更新最后登录时间，返回用户详情
-//  3. 不存在 → 自动注册新用户(UserInfo + UserAuth + 默认角色)，返回用户详情
+//  1. 通过 openID 查找 UserAuth 记录
+//  2. 存在 → 更新最后登录时间，构建完整会话用户详情
+//  3. 不存在 → 自动注册新用户(UserInfo + UserAuth + 默认角色)，构建完整会话用户详情
 func (s *UserAuthService) FindOrCreateBySocialLogin(
 	ctx context.Context,
 	openID string,
 	loginType int,
 	nickname string,
 	avatar string,
-	token string,
-) (*dto.UserInfoDTO, error) {
+) (*dto.UserDetailsDTO, error) {
 	var userAuth model.UserAuth
+	var userInfo model.UserInfo
+	var lastLoginTime time.Time
 
 	// Step 1: 查找已有账号
 	// 先仅按 openID 查找（不限制 login_type），因为 username 有唯一索引
@@ -665,74 +666,83 @@ func (s *UserAuthService) FindOrCreateBySocialLogin(
 		First(&userAuth).Error
 
 	if err == nil {
-		// 已有该 OpenID 的认证记录 → 更新登录时间并返回
-		now := time.Now()
-		s.db.WithContext(ctx).Model(&userAuth).Updates(map[string]interface{}{
-			"last_login_time": now,
-			"password":        token,
+		// 已有该 OpenID 的认证记录 → 只更新最后登录时间（不再把第三方 accessToken 写入 password）
+		lastLoginTime = time.Now()
+		if updateErr := s.db.WithContext(ctx).Model(&userAuth).
+			Update("last_login_time", lastLoginTime).Error; updateErr != nil {
+			slog.Warn("更新社交登录时间失败", "user_auth_id", userAuth.ID, "error", updateErr)
+		}
+
+		if queryErr := s.db.WithContext(ctx).First(&userInfo, userAuth.UserID).Error; queryErr != nil {
+			return nil, fmt.Errorf("查询社交登录用户信息失败: %w", queryErr)
+		}
+	} else if errors.IsStd(err, gorm.ErrRecordNotFound) {
+		// Step 2: 新用户 → 自动注册 (事务)
+		txErr := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// 创建用户基本信息
+			userInfo = model.UserInfo{
+				Nickname: nickname,
+				Avatar:   avatar,
+			}
+			if err := tx.Create(&userInfo).Error; err != nil {
+				return fmt.Errorf("创建UserInfo失败: %w", err)
+			}
+
+			// 创建认证记录（第三方登录不存储 accessToken 到 password 字段）
+			lastLoginTime = time.Now()
+			newAuth := model.UserAuth{
+				UserID:        userInfo.ID,
+				Username:      openID,
+				Password:      "",
+				LoginType:     int8(loginType),
+				LastLoginTime: &lastLoginTime,
+			}
+			if err := tx.Create(&newAuth).Error; err != nil {
+				return fmt.Errorf("创建UserAuth失败: %w", err)
+			}
+			userAuth = newAuth
+
+			// 分配默认角色
+			var defaultRole model.Role
+			if err := tx.Where("is_default = ?", 1).First(&defaultRole).Error; err == nil {
+				tx.Exec("INSERT INTO t_user_role(user_id, role_id) VALUES (?, ?)", userInfo.ID, defaultRole.ID)
+			}
+
+			slog.Info("社交登录自动注册",
+				"user_id", userInfo.ID,
+				"type", loginType,
+				"nickname", nickname,
+			)
+			return nil
 		})
-
-		var userInfo model.UserInfo
-		s.db.WithContext(ctx).First(&userInfo, userAuth.UserID)
-
-		return &dto.UserInfoDTO{
-			ID:       userInfo.ID,
-			Nickname: userInfo.Nickname,
-			Avatar:   userInfo.Avatar,
-		}, nil
-	}
-
-	if !errors.IsStd(err, gorm.ErrRecordNotFound) {
+		if txErr != nil {
+			return nil, fmt.Errorf("社交注册失败: %w", txErr)
+		}
+	} else {
 		return nil, fmt.Errorf("查询UserAuth失败: %w", err)
 	}
 
-	// Step 2: 新用户 → 自动注册 (事务)
-	var userInfo model.UserInfo
-	txErr := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// 创建用户基本信息
-		userInfo = model.UserInfo{
-			Nickname: nickname,
-			Avatar:   avatar,
-		}
-		if err := tx.Create(&userInfo).Error; err != nil {
-			return fmt.Errorf("创建UserInfo失败: %w", err)
-		}
+	// 关键：会话 ID 必须使用 UserAuth.id（与账号密码登录/踢人下线保持一致），UserInfoID 独立记录
+	return buildSocialUserDetails(&userAuth, &userInfo, s.GetUserRoleNames(ctx, userInfo.ID), lastLoginTime), nil
+}
 
-		// 创建认证记录
-		newAuth := model.UserAuth{
-			UserID:      userInfo.ID,
-			Username:    openID,
-			Password:    token,
-			LoginType:   int8(loginType),
-			LastLoginTime: func() *time.Time { t := time.Now(); return &t }(),
-		}
-		if err := tx.Create(&newAuth).Error; err != nil {
-			return fmt.Errorf("创建UserAuth失败: %w", err)
-		}
-
-		// 分配默认角色
-		var defaultRole model.Role
-		if err := tx.Where("is_default = ?", 1).First(&defaultRole).Error; err == nil {
-			tx.Exec("INSERT INTO t_user_role(user_id, role_id) VALUES (?, ?)", userInfo.ID, defaultRole.ID)
-		}
-
-		slog.Info("社交登录自动注册",
-			"user_id", userInfo.ID,
-			"type", loginType,
-			"nickname", nickname,
-		)
-		return nil
-	})
-
-	if txErr != nil {
-		return nil, fmt.Errorf("社交注册失败: %w", txErr)
+// buildSocialUserDetails 构造第三方登录的用户会话详情（DB 查询外提为纯函数便于单元测试）
+func buildSocialUserDetails(userAuth *model.UserAuth, userInfo *model.UserInfo, roles []string, lastLoginTime time.Time) *dto.UserDetailsDTO {
+	return &dto.UserDetailsDTO{
+		ID:            userAuth.ID,
+		UserInfoID:    userInfo.ID,
+		Email:         userInfo.Email,
+		LoginType:     int(userAuth.LoginType),
+		Username:      userAuth.Username,
+		Roles:         roles,
+		Nickname:      userInfo.Nickname,
+		Avatar:        userInfo.Avatar,
+		Intro:         userInfo.Intro,
+		Website:       userInfo.Website,
+		IsSubscribe:   userInfo.IsSubscribe,
+		IsDisable:     userInfo.IsDisable,
+		LastLoginTime: lastLoginTime,
 	}
-
-	return &dto.UserInfoDTO{
-		ID:       userInfo.ID,
-		Nickname: userInfo.Nickname,
-		Avatar:   userInfo.Avatar,
-	}, nil
 }
 
 // ===== DTO转换 =====
@@ -852,28 +862,32 @@ func (s *UserAuthService) ListOnlineUsers(ctx context.Context, cond dto.Conditio
 }
 
 // RemoveOnlineUser 下线指定用户（对标Java UserInfoServiceImpl.removeOnlineUser）
-// 流程：1. 根据 userInfoId 查询 userId  2. 删除 Redis Session
+// 流程：1. 查询该用户全部登录方式（邮箱/QQ等）对应的 UserAuth.id  2. 删除对应 Redis Session
 func (s *UserAuthService) RemoveOnlineUser(ctx context.Context, userInfoId uint) error {
-	// Step 1: 根据 userInfoId 查询 userId (对标Java userAuthMapper.selectOne)
-	var auth model.UserAuth
+	// Step 1: 查询 userInfoId 下所有认证记录（同一用户可能绑定邮箱/OAuth 多种登录方式）
+	var auths []model.UserAuth
 	if err := s.db.WithContext(ctx).
 		Select("id").
 		Where("user_info_id = ?", userInfoId).
-		First(&auth).Error; err != nil {
-		if errors.IsStd(err, gorm.ErrRecordNotFound) {
-			return errors.ErrUserNotFound
-		}
+		Find(&auths).Error; err != nil {
 		return fmt.Errorf("查询用户认证信息失败: %w", err)
 	}
+	if len(auths) == 0 {
+		return errors.ErrUserNotFound
+	}
 
-	// Step 2: 删除 Redis Session (对标Java tokenService.delLoginUser(userId))
+	// Step 2: 批量删除 Redis Session（Session Hash field 为 UserAuth.id）
 	if s.rdb != nil {
-		if err := s.rdb.HDel(ctx, constant.LoginUser, fmt.Sprintf("%d", auth.ID)).Err(); err != nil {
-			slog.Warn("删除Redis Session失败", "userId", auth.ID, "error", err.Error())
+		fields := make([]string, 0, len(auths))
+		for _, auth := range auths {
+			fields = append(fields, fmt.Sprintf("%d", auth.ID))
+		}
+		if err := s.rdb.HDel(ctx, constant.LoginUser, fields...).Err(); err != nil {
+			slog.Warn("删除Redis Session失败", "fields", fields, "error", err.Error())
 			// 不返回错误，继续执行
 		}
 	}
 
-	slog.Info("用户已下线", "userInfoId", userInfoId, "userId", auth.ID)
+	slog.Info("用户已下线", "userInfoId", userInfoId, "sessionFields", len(auths))
 	return nil
 }

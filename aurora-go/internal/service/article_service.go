@@ -274,10 +274,51 @@ func (s *ArticleService) GetArticleByID(ctx context.Context, id uint) (*dto.Arti
 	return result, nil
 }
 
+// articleSortColumns 前台文章列表允许的排序字段白名单（防止 ORDER BY SQL 注入）
+var articleSortColumns = map[string]string{
+	"id":          "id",
+	"createTime":  "create_time",
+	"create_time": "create_time",
+	"updateTime":  "update_time",
+	"update_time": "update_time",
+	"isTop":       "is_top",
+	"is_top":      "is_top",
+	"isFeatured":  "is_featured",
+	"is_featured": "is_featured",
+}
+
+// resolveArticleOrder 解析排序参数为安全的 ORDER BY 子句（仅白名单字段 + asc/desc）
+func resolveArticleOrder(sort, order string) (string, error) {
+	sort = strings.TrimSpace(sort)
+	if sort == "" {
+		return "is_top DESC, create_time DESC", nil
+	}
+	column, ok := articleSortColumns[sort]
+	if !ok {
+		return "", errors.ErrInvalidParams.WithMsg("不支持的排序字段")
+	}
+	order = strings.TrimSpace(order)
+	dir := "DESC"
+	switch {
+	case order == "" || strings.EqualFold(order, "desc"):
+		dir = "DESC"
+	case strings.EqualFold(order, "asc"):
+		dir = "ASC"
+	default:
+		return "", errors.ErrInvalidParams.WithMsg("无效的排序方向")
+	}
+	return column + " " + dir, nil
+}
+
 // ListArticles 分页查询文章列表 (前台用, 只查已发布非删除)
 func (s *ArticleService) ListArticles(ctx context.Context, cond dto.ConditionVO, page dto.PageVO) (*dto.PageResultDTO, error) {
 	var articles []model.Article
 	var count int64
+
+	orderClause, err := resolveArticleOrder(cond.Sort, cond.Order)
+	if err != nil {
+		return nil, err
+	}
 
 	baseQuery := s.db.WithContext(ctx).
 		Model(&model.Article{}).
@@ -299,23 +340,14 @@ func (s *ArticleService) ListArticles(ctx context.Context, cond dto.ConditionVO,
 
 	// 统计总数
 	if err := baseQuery.Count(&count).Error; err != nil {
-		return nil, fmt.Errorf("统计文章数失败: %w", err)
-	}
-
-	// 排序: 默认按置顶+创建时间
-	orderClause := "is_top DESC, create_time DESC"
-	if cond.Sort != "" {
-		dir := "DESC"
-		if strings.EqualFold(cond.Order, "asc") {
-			dir = "ASC"
-		}
-		orderClause = cond.Sort + " " + dir
+		slog.Error("统计文章数失败", "error", err)
+		return nil, errors.ErrInternalServer.WithMsg("查询文章列表失败")
 	}
 
 	// 分页查询 (含预加载)
 	offset := page.GetOffset()
 	if err := baseQuery.
-		Select("id, user_id, article_cover, article_title, article_content, is_top, is_featured, status, type, category_id, create_time, update_time").
+		Select("id, user_id, article_cover, article_title, article_abstract, article_content, is_top, is_featured, status, type, category_id, create_time, update_time").
 		Preload("Category", func(db *gorm.DB) *gorm.DB {
 			return db.Select("id, category_name")
 		}).
@@ -329,7 +361,8 @@ func (s *ArticleService) ListArticles(ctx context.Context, cond dto.ConditionVO,
 		Limit(page.PageSize).
 		Offset(offset).
 		Find(&articles).Error; err != nil {
-		return nil, fmt.Errorf("查询文章列表失败: %w", err)
+		slog.Error("查询文章列表失败", "error", err)
+		return nil, errors.ErrInternalServer.WithMsg("查询文章列表失败")
 	}
 
 	list := make([]dto.ArticleCardDTO, len(articles))
@@ -454,6 +487,7 @@ func (s *ArticleService) UpdateArticle(ctx context.Context, vo vo.ArticleVO) (*m
 
 		// 更新文章字段
 		article.ArticleTitle = vo.ArticleTitle
+		article.ArticleAbstract = vo.ArticleAbstract
 		article.ArticleContent = vo.ArticleContent
 		if vo.ArticleCover != "" {
 			article.ArticleCover = vo.ArticleCover
@@ -896,7 +930,7 @@ func (s *ArticleService) searchArticlesByMySQLDTO(ctx context.Context, keywords 
 		list[i] = dto.ArticleSearchDTO{
 			ID:             a.ID,
 			ArticleTitle:   a.ArticleTitle,
-			ArticleContent: a.ArticleContent,
+			ArticleContent: excerptFromText(a.ArticleContent, articleCardExcerptRunes),
 		}
 	}
 	return list, nil
@@ -914,7 +948,11 @@ func (s *ArticleService) convertESResultsToSearchDTO(esResults []map[string]inte
 			item.ArticleTitle = title
 		}
 		if content, ok := r["articleContent"].(string); ok {
-			item.ArticleContent = content // 已包含 <em> 高亮标签
+			if strings.Contains(content, "<mark>") {
+				item.ArticleContent = content // ES 高亮片段，保留 <mark> 标记
+			} else {
+				item.ArticleContent = excerptFromText(content, articleCardExcerptRunes)
+			}
 		}
 		list = append(list, item)
 	}
@@ -1136,7 +1174,7 @@ func (s *ArticleService) GetTopArticles(ctx context.Context, limit int) ([]dto.A
 
 	// 性能优化：只查询必要字段，避免 SELECT *
 	if err := s.db.WithContext(ctx).
-		Select("id, user_id, article_cover, article_title, article_content, is_top, is_featured, status, type, category_id, create_time, update_time").
+		Select("id, user_id, article_cover, article_title, article_abstract, article_content, is_top, is_featured, status, type, category_id, create_time, update_time").
 		Where("is_delete = 0 AND status = 1 AND (is_top = 1 OR is_featured = 1)").
 		Preload("Tags", func(db *gorm.DB) *gorm.DB {
 			return db.Select("id, tag_name") // 只加载标签名
@@ -1246,7 +1284,7 @@ func (s *ArticleService) toArticleCardDTO(a *model.Article) dto.ArticleCardDTO {
 		ID:             a.ID,
 		ArticleCover:   a.ArticleCover,
 		ArticleTitle:   a.ArticleTitle,
-		ArticleContent: a.ArticleContent,
+		ArticleContent: buildArticleExcerpt(a, articleCardExcerptRunes),
 		IsTop:          a.IsTop,
 		IsFeatured:     a.IsFeatured,
 		Author:         author,
@@ -1344,6 +1382,38 @@ func (s *ArticleService) ImportArticles(ctx context.Context, userID uint, conten
 }
 
 func int8Ptr(v int8) *int8 { return &v }
+
+// articleCardExcerptRunes 卡片/列表接口返回的摘要最大字符数（避免返回整篇正文）
+const articleCardExcerptRunes = 200
+
+// markdownNoiseReplacer 去除摘要中常见的 Markdown 标记符号，避免卡片出现 &gt; 等残留
+var markdownNoiseReplacer = strings.NewReplacer("**", "", "#", "", ">", "", "`", "", "*", "")
+
+// excerptFromText 将文本压缩为单行纯文本摘要（去除 HTML 标签与 Markdown 符号、合并空白并截断）
+func excerptFromText(text string, maxRunes int) string {
+	text = strings.TrimSpace(util.StripTags(text))
+	if text == "" {
+		return ""
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	text = strings.TrimSpace(markdownNoiseReplacer.Replace(text))
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+// buildArticleExcerpt 生成文章卡片摘要：优先使用人工摘要，其次截取正文纯文本
+func buildArticleExcerpt(a *model.Article, maxRunes int) string {
+	if a == nil {
+		return ""
+	}
+	if abstract := strings.TrimSpace(a.ArticleAbstract); abstract != "" {
+		return excerptFromText(abstract, maxRunes)
+	}
+	return excerptFromText(a.ArticleContent, maxRunes)
+}
 
 // getCategoryID 安全获取分类ID（处理指针类型）
 func getCategoryID(categoryID *uint) uint {

@@ -519,7 +519,7 @@ func toSimpleArticleCard(a *model.Article) dto.ArticleCardDTO {
 		ID:             a.ID,
 		ArticleCover:   a.ArticleCover,
 		ArticleTitle:   a.ArticleTitle,
-		ArticleContent: a.ArticleContent,
+		ArticleContent: buildArticleExcerpt(a, articleCardExcerptRunes),
 		IsTop:          a.IsTop,
 		IsFeatured:     a.IsFeatured,
 		Status:         a.Status,

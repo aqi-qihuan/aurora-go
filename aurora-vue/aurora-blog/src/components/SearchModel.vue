@@ -79,8 +79,8 @@
                         </svg>
                       </div>
                       <div class="search-hit-content-wrapper">
-                        <span class="search-hit-title" v-html="result.articleContent"></span>
-                        <span class="search-hit-path" v-html="result.articleTitle"></span>
+                        <span class="search-hit-title" v-html="sanitizeHighlight(result.articleContent)"></span>
+                        <span class="search-hit-path" v-html="sanitizeHighlight(result.articleTitle)"></span>
                       </div>
                       <div class="search-hit-action">
                         <svg class="DocSearch-Hit-Select-Icon" width="20" height="20" viewBox="0 0 20 20">
@@ -126,8 +126,8 @@
                         </svg>
                       </div>
                       <div class="search-hit-content-wrapper">
-                        <span class="search-hit-title" v-html="result.articleContent"></span>
-                        <span class="search-hit-path" v-html="result.articleTitle"></span>
+                        <span class="search-hit-title" v-html="sanitizeHighlight(result.articleContent)"></span>
+                        <span class="search-hit-path" v-html="sanitizeHighlight(result.articleTitle)"></span>
                       </div>
                       <div class="search-hit-action">
                         <svg class="DocSearch-Hit-Select-Icon" width="20" height="20" viewBox="0 0 20 20">
@@ -406,12 +406,25 @@ export default defineComponent({
       searchIndexStatus.value = false
       isEmpty.value = false
     }
+    // 搜索高亮仅允许 <mark>/<em> 标签，其余 HTML 一律转义，避免 v-html 注入
+    const sanitizeHighlight = (raw: any): string => {
+      if (typeof raw !== 'string' || raw === '') return ''
+      return raw
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/&lt;mark&gt;/g, '<mark>')
+        .replace(/&lt;\/mark&gt;/g, '</mark>')
+        .replace(/&lt;em&gt;/g, '<em>')
+        .replace(/&lt;\/em&gt;/g, '</em>')
+    }
     return {
       openModal: computed(() => openModal.value),
       openSearchContainer: computed(() => openSearchContainer.value),
       searchResultsCount: computed(() => {
         return t('settings.search-result').replace('[total]', String(searchResults.value.length))
       }),
+      sanitizeHighlight,
       handleStatusChange,
       handleLinkClick,
       searchInput,

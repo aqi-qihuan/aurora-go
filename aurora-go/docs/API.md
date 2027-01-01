@@ -92,7 +92,7 @@ Authorization: Bearer <JWT_TOKEN>
 | `albumId` | uint | 相册 ID 筛选（照片列表） |
 | `isDelete` | int | 软删除标记（`1` 查看回收站，`0` 正常数据） |
 | `dateStart` / `dateEnd` | string | 日期范围起止 |
-| `sort` / `order` | string | 排序字段与方向（`asc`/`desc`） |
+| `sort` / `order` | string | 排序字段与方向（`asc`/`desc`）。文章列表仅接受白名单字段：`id`、`createTime`/`create_time`、`updateTime`/`update_time`、`isTop`/`is_top`、`isFeatured`/`is_featured`，其余值返回 `不支持的排序字段` |
 | `loginType` | int | 登录类型筛选（用户列表） |
 
 - **标准分页响应 `PageResultDTO`**（后台文章、分类、标签、评论列表等）：
@@ -186,6 +186,9 @@ Authorization: Bearer <JWT_TOKEN>
 | 用户 | PUT | `/api/users/subscribe` | 更新邮件订阅状态（`isSubscribe`） |
 | 用户 | POST | `/api/users/logout` | 登出（删除 Redis `login_user` 中对应 Session） |
 | 用户 | GET | `/api/users/info/:id` | 获取指定用户信息（后台/个人中心按 ID 查询） |
+
+> 会话校验：`JWTAuth` 严格要求 Redis `login_user` 中存在对应 Session 且账号未禁用；登出/踢下线/禁用后旧 JWT 立即返回 401/403。
+> 评论内容：`commentContent` 为纯文本（去除全部 HTML 标签，最长 1000 字，去除后为空返回参数错误）。
 
 ---
 

@@ -321,10 +321,12 @@ func (s *ESService) SearchArticles(ctx context.Context, keywords string, page, s
 		source := h["_source"].(map[string]interface{})
 		highlight := h["highlight"]
 
+		sourceContent, _ := source["articleContent"].(string)
 		article := map[string]interface{}{
-			"id":             source["id"],
-			"articleTitle":   source["articleTitle"],
-			"articleContent": source["articleContent"],
+			"id":           source["id"],
+			"articleTitle": source["articleTitle"],
+			// 无高亮片段时仅返回截断摘要，避免搜索接口返回整篇正文
+			"articleContent": excerptFromText(sourceContent, articleCardExcerptRunes),
 		}
 
 		// 处理高亮

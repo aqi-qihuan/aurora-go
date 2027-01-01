@@ -1,4 +1,4 @@
-# Aurora 生产 Nginx 参考配置（与服务器 /opt/aurora/nginx/conf/nginx.conf 同步：2026-12-23）
+# Aurora 生产 Nginx 参考配置（与服务器 /opt/aurora/nginx/conf/nginx.conf 同步：2027-01-01）
 # 挂载关系：宿主机 /opt/aurora/nginx/conf -> aurora-nginx 容器 /etc/nginx
 # 静态目录挂载：/opt/aurora/vue/blog -> /usr/share/nginx/blog；/opt/aurora/vue/admin -> /usr/share/nginx/admin
 # 其他子域名配置文件（pan.aqi125.cn.conf、link.aqi125.cn.conf）位于服务器 /opt/aurora/nginx/conf/conf.d/*.conf
@@ -31,7 +31,7 @@ http {
     gzip_min_length 1k;
     gzip_buffers     4 16k;
     gzip_comp_level 4;
-    gzip_types text/plain application/javascript application/x-javascript text/css application/xml text/javascript application/x-httpd-php image/jpeg image/gif image/png;
+    gzip_types text/plain text/css text/javascript application/javascript application/x-javascript application/json application/xml application/rss+xml image/svg+xml font/woff2 image/jpeg image/gif image/png;
     gzip_vary on;
 
     # SSL配置
@@ -50,6 +50,7 @@ http {
     # 主站配置
     server {
         listen  443 ssl;
+        http2 on;
         server_name  aqi125.cn www.aqi125.cn;
 
         add_header X-Frame-Options "SAMEORIGIN" always;
@@ -98,6 +99,18 @@ http {
             proxy_set_header X-Forwarded-Proto $scheme;
         }
 
+        location = /index.html {
+            root   /usr/share/nginx/blog;
+            expires -1;
+        }
+        location /assets/ {
+            root   /usr/share/nginx/blog;
+            expires 1y;
+            add_header Cache-Control "public, immutable" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            access_log off;
+            try_files $uri =404;
+        }
         location / {
             root   /usr/share/nginx/blog;
             index  index.html index.htm;
@@ -124,11 +137,24 @@ http {
     # 管理后台配置
     server {
         listen  443 ssl;
+        http2 on;
         server_name  admin.aqi125.cn;
 
         ssl_certificate /etc/nginx/cert/admin.aqi125.cn_bundle.pem;
         ssl_certificate_key /etc/nginx/cert/admin.aqi125.cn.key;
 
+        location = /index.html {
+            root   /usr/share/nginx/admin;
+            expires -1;
+        }
+        location /assets/ {
+            root   /usr/share/nginx/admin;
+            expires 1y;
+            add_header Cache-Control "public, immutable" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            access_log off;
+            try_files $uri =404;
+        }
         location / {
             root   /usr/share/nginx/admin;
             index  index.html index.htm;

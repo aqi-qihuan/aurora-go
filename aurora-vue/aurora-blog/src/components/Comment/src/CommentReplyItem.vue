@@ -3,7 +3,18 @@
     <div class="reply-item-row">
       <Avatar :url="reply.avatar" />
       <div class="reply-bubble">
-        <p class="reply-content" v-html="commentContent.replaceAll('\n', '<br>')" />
+        <p class="reply-content">
+          <template v-if="showReplyUser">
+            <a
+              v-if="replyWebsite"
+              :href="replyWebsite"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="reply-link">@{{ reply.replyNickname }}</a>
+            <span v-else class="reply-link">@{{ reply.replyNickname }}</span>
+            {{ ' ' }}
+          </template>{{ reply.commentContent }}
+        </p>
         <div class="reply-meta">
           <span class="reply-author">{{ reply.nickname }} · {{ time }}</span>
           <button @click="clickOnSonReply" class="reply-btn">
@@ -64,21 +75,15 @@ export default defineComponent({
       reactiveData.show = false
     }
     provide('parentId', computed(() => props.reply.id))
-    const commentContent = computed(() => {
-      if (props.reply.replyUserId !== props.commentUserId) {
-        const nickname = props.reply.replyNickname || ''
-        const website = props.reply.replyWebsite || ''
-        if (website) {
-          return `<a href="${website}" target="_blank" rel="noopener noreferrer" class="reply-link">@${nickname}</a> ` +
-            props.reply.commentContent
-        }
-        return `<span class="reply-link">@${nickname}</span> ` + props.reply.commentContent
-      }
-      return props.reply.commentContent
+    const showReplyUser = computed(() => props.reply.replyUserId !== props.commentUserId)
+    const replyWebsite = computed(() => {
+      const website = (props.reply.replyWebsite || '').trim()
+      return /^https?:\/\//i.test(website) ? website : ''
     })
     return {
       ...toRefs(reactiveData),
-      commentContent,
+      showReplyUser,
+      replyWebsite,
       time,
       clickOnSonReply,
       changeShow

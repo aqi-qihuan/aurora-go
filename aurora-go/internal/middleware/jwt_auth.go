@@ -84,21 +84,33 @@ func JWTAuth() gin.HandlerFunc {
 		}
 
 		// 从Redis获取完整用户详情（含角色、权限等）
+		// 必须严格校验 Redis Session：登出/踢下线/禁用后旧 JWT 不得继续访问受保护接口
 		userDetail, err := tokenSvc.GetUserDetailDTO(tokenString)
 		if err != nil {
-			// Redis中无Session，但至少设置了userId（用于发布说说等基础操作）
-			c.Set("user_id", userId)
-			c.Next()
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"code":    401,
+				"message": "Token无效或已过期，请重新登录",
+			})
+			return
+		}
+		if userDetail == nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"code":    401,
+				"message": "Session已过期，请重新登录",
+			})
+			return
+		}
+		if userDetail.IsDisable == 1 {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"code":    403,
+				"message": "账号已被禁用，请联系管理员",
+			})
 			return
 		}
 
-		// 将用户信息注入Context
-		if userDetail != nil {
-			setUserContext(c, userDetail)
-		} else {
-			// Redis中无Session，仅设置userId
-			c.Set("user_id", userId)
-		}
+		// 自动续期并注入用户上下文
+		tokenSvc.RenewToken(userDetail)
+		setUserContext(c, userDetail)
 
 		c.Next()
 	}

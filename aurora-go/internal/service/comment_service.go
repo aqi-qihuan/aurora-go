@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -32,10 +34,32 @@ func NewCommentService(db *gorm.DB, statsService *RedisStatsService) *CommentSer
 	}
 }
 
+// normalizeCommentContent 校验并清洗评论内容：去除全部 HTML 标签，按纯文本存储，防止存储型 XSS
+func normalizeCommentContent(raw string) (string, error) {
+	content := strings.TrimSpace(raw)
+	if content == "" {
+		return "", errors.ErrInvalidParams.WithMsg("评论内容不能为空")
+	}
+	if utf8.RuneCountInString(content) > 1000 {
+		return "", errors.ErrInvalidParams.WithMsg("评论内容不能超过1000字")
+	}
+	content = strings.TrimSpace(util.StripTags(content))
+	if content == "" {
+		return "", errors.ErrInvalidParams.WithMsg("评论内容无效")
+	}
+	return content, nil
+}
+
 // CreateComment 发表评论 (含IP归属地解析 + 敏感词过滤 + MQ通知 + 审核逻辑)
 func (s *CommentService) CreateComment(ctx context.Context, userID uint, vo vo.CommentVO, clientIP string) (*model.Comment, error) {
 	if userID == 0 {
 		return nil, errors.ErrUnauthorized.WithMsg("请先登录")
+	}
+
+	// 评论内容校验与 XSS 清洗：按纯文本存储，去除全部 HTML 标签（防止存储型 XSS）
+	content, err := normalizeCommentContent(vo.Content)
+	if err != nil {
+		return nil, err
 	}
 
 	// 读取网站配置（对标Java: WebsiteConfigDTO websiteConfig = auroraInfoService.getWebsiteConfig()）
@@ -61,12 +85,12 @@ func (s *CommentService) CreateComment(ctx context.Context, userID uint, vo vo.C
 
 	var comment model.Comment
 
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		comment = model.Comment{
 			UserID:         userID,
 			Type:           vo.Type,
 			ParentID:       vo.ParentID,
-			CommentContent: vo.Content,
+			CommentContent: content,
 			IsReview:       isReview,
 			TopicID:        nil,
 		}
@@ -128,9 +152,6 @@ func (s *CommentService) CreateComment(ctx context.Context, userID uint, vo vo.C
 		if vo.ParentID > 0 && vo.ReplyUserID != nil {
 			comment.ReplyUserID = vo.ReplyUserID
 		}
-
-		// TODO: P0-8 敏感词过滤
-		_ = util.SanitizeHTML(vo.Content)
 
 		if err := tx.Create(&comment).Error; err != nil {
 			return fmt.Errorf("创建评论失败: %w", err)

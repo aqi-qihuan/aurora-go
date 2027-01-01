@@ -94,33 +94,32 @@ func (s *QQOAuthService) Login(ctx context.Context, req *dto.QQLoginVO) (*dto.Us
 	)
 
 	// Step 3: 查找或创建本地用户 (对标Java getUserAuth / saveUserDetail)
-	userInfoDTO, err := s.userSvc.FindOrCreateBySocialLogin(
+	// 返回的会话用户详情已包含 UserAuth.id（会话键）、UserInfoID（资料关联 ID）与数据库角色
+	userDetail, err := s.userSvc.FindOrCreateBySocialLogin(
 		ctx,
 		req.OpenID,
 		constant.LoginTypeQQ,
 		qqUser.Nickname,
 		qqAvatar,
-		req.AccessToken,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("用户注册/登录处理失败: %w", err)
 	}
 
-	// Step 4: 生成JWT Token（角色从数据库读取，避免空角色导致 RBAC 403 或硬编码越权）
-	userDetails := &dto.UserDetailsDTO{
-		ID:       userInfoDTO.ID,
-		Nickname: userInfoDTO.Nickname,
-		Avatar:   userInfoDTO.Avatar,
-		Email:    userInfoDTO.Email,
-		Roles:    s.userSvc.GetUserRoleNames(ctx, userInfoDTO.ID),
-	}
-	token, err := s.tokenSvc.CreateToken(userDetails)
+	// Step 4: 生成JWT Token（Session 的 ID/UserInfoID 与账号密码登录保持一致）
+	token, err := s.tokenSvc.CreateToken(userDetail)
 	if err != nil {
 		return nil, fmt.Errorf("生成Token失败: %w", err)
 	}
-	userInfoDTO.Token = token
 
-	return userInfoDTO, nil
+	// 响应保持兼容：id 仍返回 t_user_info.id
+	return &dto.UserInfoDTO{
+		ID:       userDetail.UserInfoID,
+		Nickname: userDetail.Nickname,
+		Avatar:   userDetail.Avatar,
+		Email:    userDetail.Email,
+		Token:    token,
+	}, nil
 }
 
 // ===== 内部方法 =====
