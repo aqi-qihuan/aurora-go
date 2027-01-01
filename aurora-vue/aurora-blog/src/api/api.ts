@@ -1,5 +1,8 @@
 import axios from 'axios'
 
+// 相册列表在导航栏与移动端菜单都会请求，合并为同一次请求并缓存结果，避免重复接口调用
+let albumsRequest: Promise<any> | null = null
+
 export default {
   getTopAndFeaturedArticles: () => {
     return axios.get('/api/articles/topAndFeatured')
@@ -74,7 +77,13 @@ export default {
     })
   },
   getAlbums: () => {
-    return axios.get('/api/photos/albums')
+    if (!albumsRequest) {
+      albumsRequest = axios.get('/api/photos/albums').catch((err) => {
+        albumsRequest = null
+        return Promise.reject(err)
+      })
+    }
+    return albumsRequest
   },
   getPhotosByAlbumId: (albumId: any, params: any) => {
     return axios.get('/api/albums/' + albumId + '/photos', {

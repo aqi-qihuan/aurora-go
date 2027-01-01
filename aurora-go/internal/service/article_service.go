@@ -242,8 +242,11 @@ func (s *ArticleService) GetArticleByID(ctx context.Context, id uint) (*dto.Arti
 	result := s.toArticleDTO(&article)
 
 	// 查询上一篇文章 (ID < 当前ID 的最大值, 只查已发布非删除的文章)
+	// 性能优化：仅取卡片所需字段，正文只截取前 400 字符用于摘要，避免加载整篇 longtext
+	const cardSelect = "id, user_id, article_cover, article_title, article_abstract, LEFT(article_content, 400) AS article_content, is_top, is_featured, status, type, category_id, create_time, update_time"
 	var preArt model.Article
 	preErr := s.db.WithContext(ctx).
+		Select(cardSelect).
 		Where("is_delete = 0 AND status = 1 AND id < ?", id).
 		Preload("Tags").
 		Preload("Category").
@@ -259,6 +262,7 @@ func (s *ArticleService) GetArticleByID(ctx context.Context, id uint) (*dto.Arti
 	// 查询下一篇文章 (ID > 当前ID 的最小值, 查已发布非删除的文章)
 	var nextArt model.Article
 	nextErr := s.db.WithContext(ctx).
+		Select(cardSelect).
 		Where("is_delete = 0 AND status = 1 AND id > ?", id).
 		Preload("Tags").
 		Preload("Category").
@@ -420,10 +424,18 @@ func (s *ArticleService) ListAdminArticles(ctx context.Context, cond dto.Conditi
 		"page", page.PageNum,
 	)
 
-	// 使用 ArticleAdminDTO（对标Java ArticleAdminDTO）
+	// 使用 ArticleAdminDTO（对标Java ArticleAdminDTO），浏览量一次 pipeline 批量获取
+	viewsMap := map[uint]uint64{}
+	if s.statsService != nil && len(articles) > 0 {
+		ids := make([]uint, len(articles))
+		for i := range articles {
+			ids[i] = articles[i].ID
+		}
+		viewsMap = s.statsService.GetArticleViews(ctx, ids)
+	}
 	list := make([]dto.ArticleAdminDTO, len(articles))
 	for i, a := range articles {
-		list[i] = s.toArticleAdminDTO(&a)
+		list[i] = s.toArticleAdminDTO(&a, int(viewsMap[a.ID]))
 	}
 
 	// BUG-013：全量状态统计（不受当前分页影响）
@@ -1218,13 +1230,11 @@ func (s *ArticleService) toArticleDTO(a *model.Article) *dto.ArticleDTO {
 		tags[i] = dto.TagDTO{ID: t.ID, TagName: t.TagName}
 	}
 
-	// 从 Redis 获取统计信息
+	// 一次 pipeline 从 Redis 获取浏览量 + 点赞数
 	var viewCount uint64
 	var likeCount int64
 	if s.statsService != nil {
-		ctx := context.Background()
-		viewCount, _ = s.statsService.GetArticleView(ctx, a.ID)
-		likeCount, _ = s.statsService.GetArticleLikeCount(ctx, a.ID)
+		viewCount, likeCount = s.statsService.GetArticleDetailStats(context.Background(), a.ID)
 	}
 
 	articleDTO := &dto.ArticleDTO{
@@ -1307,15 +1317,7 @@ func (s *ArticleService) toArticleCardDTO(a *model.Article) dto.ArticleCardDTO {
 }
 
 // toArticleAdminDTO 转换为后台文章管理DTO（完全对标Java ArticleAdminDTO）
-func (s *ArticleService) toArticleAdminDTO(a *model.Article) dto.ArticleAdminDTO {
-	// 获取浏览量（从 Redis ZSet）
-	viewsCount := 0
-	if s.statsService != nil {
-		if count, err := s.statsService.GetArticleView(context.Background(), a.ID); err == nil {
-			viewsCount = int(count)
-		}
-	}
-
+func (s *ArticleService) toArticleAdminDTO(a *model.Article, viewsCount int) dto.ArticleAdminDTO {
 	// 构建标签列表（tagDTOs）
 	tagDTOs := make([]dto.TagDTO, len(a.Tags))
 	for i, t := range a.Tags {

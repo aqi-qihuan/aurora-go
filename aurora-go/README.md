@@ -243,7 +243,7 @@ for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8080/health && break; sleep 
 | `github.username` | `AURORA_GITHUB_USERNAME` | — | GitHub 用户名 |
 | `github.token` | `AURORA_GITHUB_TOKEN` | — | GitHub PAT（建议环境变量注入） |
 | `github.exclude` | `AURORA_GITHUB_EXCLUDE` | — | 排除仓库名（逗号分隔） |
-| `rate_limit.enabled` | `AURORA_RATE_LIMIT_ENABLED` | false | 限流中间件开关（生产建议开启） |
+| `rate_limit.enabled` | `AURORA_RATE_LIMIT_ENABLED` | true | 限流中间件开关（代码默认开启；显式 `false` 才关闭） |
 | `jwt.secret` | `AURORA_JWT_SECRET` | — | JWT HS256 密钥；**同时用作加密文章访问凭证的 HMAC-SHA256 密钥**，生产必须配置强随机长密钥（修改它会使全部已登录会话 Token 与文章凭证失效） |
 | `jwt.expire_time` | `AURORA_JWT_EXPIRE_TIME` | 168 | JWT 有效期（小时） |
 | `mysql.host/port/user/password/dbname` | `AURORA_MYSQL_*` | — | MySQL 连接（生产 compose 内填服务名 `aurora-mysql`） |

@@ -38,6 +38,8 @@ func Load(path string) (*Config, error) {
 	v.AutomaticEnv()
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.SetEnvPrefix("AURORA")
+	// 限流默认开启（安全默认值）；如需关闭可在配置文件设 rate_limit.enabled=false 或环境变量 AURORA_RATE_LIMIT_ENABLED=false
+	v.SetDefault("rate_limit.enabled", true)
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("读取配置文件 %s: %w", path, err)

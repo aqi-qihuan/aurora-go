@@ -37,6 +37,7 @@ var (
 	// 参数错误 (400)
 	ErrInvalidParams  = New(400, "请求参数错误")
 	ErrValidation    = New(401, "数据验证失败")
+	ErrTooManyRequests = New(429, "请求过于频繁，请稍后再试")
 
 	// 认证/授权 (401-403)
 	ErrUnauthorized   = New(401, "未登录或Token已过期")

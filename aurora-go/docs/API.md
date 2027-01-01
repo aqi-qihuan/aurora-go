@@ -70,6 +70,8 @@ Authorization: Bearer <JWT_TOKEN>
 > - 调用方**应以 `flag === false`（或 `code !== 200`）判断失败**，用 `message` 展示提示，不要依赖 HTTP 状态码或 `code` 数值区分业务错误。
 > - 后台前端 `src/utils/request.ts` 的响应拦截器判断 `data.code !== 20000 && data.code !== 200` 时会弹出 `data.message`；博客前台代码多用 `data.flag` 判断。
 
+> **限流保护（默认开启）**：全局中间件按 `客户端 IP + 路径最长前缀` 做 Redis 滑动窗口限流，响应头返回 `X-RateLimit-Limit / Remaining / Reset`；超限返回 **HTTP 429** `{"code":429,"message":"请求过于频繁，请稍后再试","retry_after":"...`。规则：登录 5/分、注册 3/分、验证码 1/分、改密 5/分、文章密码校验 5/分、评论 10/分、访客上报 30/分、后台 60QPS、搜索 20QPS、其他 100QPS；验证码接口另加同一邮箱 60 秒冷却与 5 次错误作废机制。
+
 ### 1.3 分页与 `statusCounts`
 
 - 分页查询参数（`util.PageQuery` 统一读取）：

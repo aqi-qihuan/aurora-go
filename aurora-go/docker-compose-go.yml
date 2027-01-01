@@ -184,6 +184,7 @@ services:
       AURORA_SERVER_MODE: release
       AURORA_SEARCH_MODE: elasticsearch
       AURORA_UPLOAD_MODE: minio
+      AURORA_RATE_LIMIT_ENABLED: "${AURORA_RATE_LIMIT_ENABLED:-true}"
     ports:
       - "8080:8080"
     volumes:

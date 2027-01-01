@@ -172,7 +172,8 @@ import tocbot from 'tocbot'
 import emitter from '@/utils/mitt'
 import { v3ImgPreviewFn } from 'v3-img-preview'
 import api from '@/api/api'
-import markdownToHtml from '@/utils/markdown'
+import { markdownToHtmlWithMermaid } from '@/utils/markdown'
+import { cleanExcerpt } from '@/utils/excerpt'
 
 export default defineComponent({
   name: 'Article',
@@ -335,13 +336,11 @@ export default defineComponent({
           }
         }
         commonStore.setHeaderImage(data.data.articleCover)
-        new Promise((resolve) => {
-          data.data.articleContent = markdownToHtml(data.data.articleContent)
-          resolve(data.data)
-        }).then((article: any) => {
-          reactiveData.article = article
-          reactiveData.wordNum = Math.round(deleteHTMLTag(article.articleContent).length / 100) / 10 + 'k'
-          reactiveData.readTime = Math.round(deleteHTMLTag(article.articleContent).length / 400) + 'mins'
+        markdownToHtmlWithMermaid(data.data.articleContent).then((html: string) => {
+          data.data.articleContent = html
+          reactiveData.article = data.data
+          reactiveData.wordNum = Math.round(deleteHTMLTag(html).length / 100) / 10 + 'k'
+          reactiveData.readTime = Math.round(deleteHTMLTag(html).length / 400) + 'mins'
           loading.value = false
           nextTick(() => {
             Prism.highlightAll()
@@ -350,26 +349,12 @@ export default defineComponent({
         })
         // 处理上一篇/下一篇文章（防御性检查：当文章是第一篇或最后一篇时，对应字段为null）
         if (data.data.preArticleCard) {
-          new Promise((resolve) => {
-            data.data.preArticleCard.articleContent = markdownToHtml(data.data.preArticleCard.articleContent)
-              .replace(/<\/?[^>]*>/g, '')
-              .replace(/[|]*\n/, '')
-              .replace(/&npsp;/gi, '')
-            resolve(data.data.preArticleCard)
-          }).then((preArticleCard: any) => {
-            reactiveData.preArticleCard = preArticleCard
-          })
+          data.data.preArticleCard.articleContent = cleanExcerpt(data.data.preArticleCard.articleContent)
+          reactiveData.preArticleCard = data.data.preArticleCard
         }
         if (data.data.nextArticleCard) {
-          new Promise((resolve) => {
-            data.data.nextArticleCard.articleContent = markdownToHtml(data.data.nextArticleCard.articleContent)
-              .replace(/<\/?[^>]*>/g, '')
-              .replace(/[|]*\n/, '')
-              .replace(/&nbsp;/gi, '')
-            resolve(data.data.nextArticleCard)
-          }).then((nextArticleCard) => {
-            reactiveData.nextArticleCard = nextArticleCard
-          })
+          data.data.nextArticleCard.articleContent = cleanExcerpt(data.data.nextArticleCard.articleContent)
+          reactiveData.nextArticleCard = data.data.nextArticleCard
         }
       })
     }

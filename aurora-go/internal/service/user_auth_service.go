@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -18,6 +19,13 @@ import (
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
+)
+
+const (
+	verifyCodeCooldownPrefix = "user:auth:code:cooldown:" // 同一邮箱发送验证码冷却
+	verifyCodeFailPrefix     = "user:auth:code:fail:"     // 同一邮箱验证码错误计数
+	verifyCodeCooldownSecond = 60                         // 发送冷却 60 秒
+	verifyCodeMaxFailures    = 5                          // 5 分钟内最多错误 5 次
 )
 
 // UserAuthService 用户认证业务逻辑 (对标 Java UserAuthServiceImpl + UserServiceImpl)
@@ -66,6 +74,38 @@ func cleanIPAddress(ip string) string {
 	return ip
 }
 
+// verifyEmailCode 校验邮箱验证码（一次性使用 + 失败次数限制防爆破）
+// 成功返回 nil 并删除验证码；失败超过阈值时作废验证码
+func (s *UserAuthService) verifyEmailCode(ctx context.Context, email, code string) error {
+	if s.rdb == nil {
+		return errors.ErrInternalServer.WithMsg("系统异常")
+	}
+	redisKey := constant.UserAuthCode + email
+	storedCode, err := s.rdb.Get(ctx, redisKey).Result()
+	if err != nil {
+		if errors.IsStd(err, redis.Nil) {
+			return errors.ErrInvalidParams.WithMsg("验证码已过期或不存在")
+		}
+		slog.Error("读取验证码失败", "error", err)
+		return errors.ErrInternalServer.WithMsg("系统异常")
+	}
+	if subtle.ConstantTimeCompare([]byte(storedCode), []byte(code)) != 1 {
+		failKey := verifyCodeFailPrefix + email
+		fails, _ := s.rdb.Incr(ctx, failKey).Result()
+		s.rdb.Expire(ctx, failKey, 5*time.Minute)
+		if fails >= verifyCodeMaxFailures {
+			s.rdb.Del(ctx, redisKey)
+			s.rdb.Del(ctx, failKey)
+			return errors.ErrInvalidParams.WithMsg("验证码错误次数过多，请重新获取")
+		}
+		return errors.ErrInvalidParams.WithMsg("验证码错误")
+	}
+	// 验证成功后删除验证码（一次性使用）并清空失败计数
+	s.rdb.Del(ctx, redisKey)
+	s.rdb.Del(ctx, verifyCodeFailPrefix+email)
+	return nil
+}
+
 // Register 注册用户 (事务: UserInfo + UserAuth)
 func (s *UserAuthService) Register(ctx context.Context, reg vo.RegisterVO) (*dto.UserDTO, error) {
 	// 验证邮箱验证码
@@ -73,19 +113,8 @@ func (s *UserAuthService) Register(ctx context.Context, reg vo.RegisterVO) (*dto
 	if email == "" {
 		email = reg.Username
 	}
-	if s.rdb != nil {
-		redisKey := constant.UserAuthCode + email
-		storedCode, err := s.rdb.Get(ctx, redisKey).Result()
-		if err != nil || storedCode == "" {
-			return nil, errors.ErrInvalidParams.WithMsg("验证码已过期或不存在")
-		}
-		if storedCode != reg.Code {
-			return nil, errors.ErrInvalidParams.WithMsg("验证码错误")
-		}
-		// 验证成功后删除验证码（一次性使用）
-		s.rdb.Del(ctx, redisKey)
-	} else {
-		slog.Warn("Redis未初始化，跳过验证码校验")
+	if err := s.verifyEmailCode(ctx, email, reg.Code); err != nil {
+		return nil, err
 	}
 
 	var user model.UserInfo
@@ -364,28 +393,10 @@ func (s *UserAuthService) ChangePassword(ctx context.Context, id uint, vo vo.Pas
 // ResetPassword 通过邮箱验证码重置密码（对标Java UserAuthServiceImpl.updatePassword）
 // Java 流程: 校验验证码 → 检查邮箱是否存在(t_user_auth.username) → 直接更新密码
 func (s *UserAuthService) ResetPassword(ctx context.Context, email string, code string, newPassword string) error {
-	// 1. 从 Redis 获取验证码
-	if s.rdb == nil {
-		return errors.ErrInternalServer.WithMsg("系统异常")
+	// 1-3. 校验并消费验证码（含失败次数限制）
+	if err := s.verifyEmailCode(ctx, email, code); err != nil {
+		return err
 	}
-
-	redisKey := constant.UserAuthCode + email
-	storedCode, err := s.rdb.Get(ctx, redisKey).Result()
-	if err != nil {
-		if errors.IsStd(err, redis.Nil) {
-			return errors.ErrInvalidParams.WithMsg("验证码已过期或不存在")
-		}
-		slog.Error("读取验证码失败", "error", err)
-		return errors.ErrInternalServer.WithMsg("系统异常")
-	}
-
-	// 2. 校验验证码
-	if storedCode != code {
-		return errors.ErrInvalidParams.WithMsg("验证码错误")
-	}
-
-	// 3. 删除已使用的验证码（一次性有效）
-	s.rdb.Del(ctx, redisKey)
 
 	// 4. 检查邮箱是否已注册（对标Java checkUser: t_user_auth.username = email）
 	var auth model.UserAuth
@@ -599,19 +610,27 @@ func (s *UserAuthService) ListUsers(ctx context.Context, cond dto.ConditionVO, p
 // SendVerificationCode 发送验证码 (邮箱验证码)
 // 对标 Java UserAuthServiceImpl.sendCode
 func (s *UserAuthService) SendVerificationCode(ctx context.Context, email string) error {
-	// 1. 生成6位随机验证码
-	code := util.GenerateCode(6)
-
-	// 2. 存入 Redis，设置5分钟TTL（对标Java redisService.setEX(USER_AUTH_CODE + email, 5, code)）
-	if s.rdb != nil {
-		redisKey := constant.UserAuthCode + email
-		if err := s.rdb.SetEx(ctx, redisKey, code, 5*time.Minute).Err(); err != nil {
-			slog.Error("验证码存入Redis失败", "email", email, "error", err)
-			return errors.ErrInternalServer.WithMsg("验证码存储失败")
-		}
-	} else {
+	if s.rdb == nil {
 		slog.Warn("Redis未初始化，无法存储验证码")
 		return errors.ErrInternalServer.WithMsg("系统异常")
+	}
+
+	// 1. 邮箱维度发送冷却（60秒），防止多 IP 绕过全局限流轰炸邮箱/SMTP
+	cooldownKey := verifyCodeCooldownPrefix + email
+	cooldownSet, err := s.rdb.SetNX(ctx, cooldownKey, 1, verifyCodeCooldownSecond*time.Second).Result()
+	if err != nil {
+		slog.Warn("验证码冷却检查失败，继续发送", "email", email, "error", err)
+	} else if !cooldownSet {
+		return errors.ErrTooManyRequests.WithMsg("验证码发送过于频繁，请60秒后再试")
+	}
+
+	// 2. 生成6位随机验证码并存入 Redis，设置5分钟TTL
+	code := util.GenerateCode(6)
+	redisKey := constant.UserAuthCode + email
+	if err := s.rdb.SetEx(ctx, redisKey, code, 5*time.Minute).Err(); err != nil {
+		slog.Error("验证码存入Redis失败", "email", email, "error", err)
+		s.rdb.Del(ctx, cooldownKey)
+		return errors.ErrInternalServer.WithMsg("验证码存储失败")
 	}
 
 	// 3. 调用 EmailService 发送邮件
@@ -623,16 +642,19 @@ func (s *UserAuthService) SendVerificationCode(ctx context.Context, email string
 		if emailSvc, ok := s.emailService.(EmailServiceInterface); ok {
 			if err := emailSvc.SendVerificationCode(email, code); err != nil {
 				slog.Error("发送验证码邮件失败", "email", email, "error", err)
-				// 删除 Redis 中的验证码（避免脏数据）
-				s.rdb.Del(ctx, constant.UserAuthCode+email)
+				// 删除 Redis 中的验证码与冷却，允许用户立即重试（避免脏数据/误锁）
+				s.rdb.Del(ctx, redisKey)
+				s.rdb.Del(ctx, cooldownKey)
 				return errors.ErrInternalServer.WithMsg("邮件发送失败，请稍后重试")
 			}
 		} else {
 			slog.Warn("EmailService 接口不匹配")
+			s.rdb.Del(ctx, cooldownKey)
 			return errors.ErrInternalServer.WithMsg("邮件服务异常")
 		}
 	} else {
 		slog.Warn("EmailService 未注入，跳过邮件发送")
+		s.rdb.Del(ctx, cooldownKey)
 		// 开发环境可以返回成功，生产环境应报错
 		return errors.ErrInternalServer.WithMsg("邮件服务未配置")
 	}

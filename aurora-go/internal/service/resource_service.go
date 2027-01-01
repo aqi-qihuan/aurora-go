@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
+	"time"
 
 	"github.com/aurora-go/aurora/internal/dto"
 	"github.com/aurora-go/aurora/internal/errors"
@@ -12,13 +14,28 @@ import (
 	"gorm.io/gorm"
 )
 
+const resourceRolesCacheTTL = 15 * time.Second
+
 // ResourceService 资源权限业务逻辑 (对标 Java ResourceServiceImpl)
 type ResourceService struct {
 	db *gorm.DB
+
+	// ListResourceRoles 结果缓存（RBAC 中间件每次后台请求调用，避免每次查库）
+	rolesCacheMu     sync.RWMutex
+	rolesCache       []dto.ResourceRoleDTO
+	rolesCacheExpire time.Time
 }
 
 func NewResourceService(db *gorm.DB) *ResourceService {
 	return &ResourceService{db: db}
+}
+
+// InvalidateResourceRolesCache 资源/角色映射变更后失效缓存
+func (s *ResourceService) InvalidateResourceRolesCache() {
+	s.rolesCacheMu.Lock()
+	s.rolesCache = nil
+	s.rolesCacheExpire = time.Time{}
+	s.rolesCacheMu.Unlock()
 }
 
 // CreateResource 创建资源权限
@@ -34,6 +51,7 @@ func (s *ResourceService) CreateResource(ctx context.Context, vo vo.ResourceVO) 
 	if err := s.db.WithContext(ctx).Create(&resource).Error; err != nil {
 		return nil, fmt.Errorf("创建资源失败: %w", err)
 	}
+	s.InvalidateResourceRolesCache()
 	return &resource, nil
 }
 
@@ -59,14 +77,18 @@ func (s *ResourceService) UpdateResource(ctx context.Context, id uint, vo vo.Res
 	if vo.IsAnonymous != nil {
 		updates["is_anonymous"] = *vo.IsAnonymous
 	}
-	return s.db.WithContext(ctx).Model(&resource).Updates(updates).Error
+	if err := s.db.WithContext(ctx).Model(&resource).Updates(updates).Error; err != nil {
+		return err
+	}
+	s.InvalidateResourceRolesCache()
+	return nil
 }
 
 // DeleteResource 删除资源权限
 func (s *ResourceService) DeleteResource(ctx context.Context, id uint) error {
 	var resource model.Resource
 
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.First(&resource, id).Error; err != nil {
 			return errors.ErrResourceNotFound
 		}
@@ -79,6 +101,10 @@ func (s *ResourceService) DeleteResource(ctx context.Context, id uint) error {
 		}
 		return nil
 	})
+	if err == nil {
+		s.InvalidateResourceRolesCache()
+	}
+	return err
 }
 
 // ListResources 获取所有资源权限列表(分页)
@@ -259,7 +285,7 @@ func (s *ResourceService) ListResourceOptions(ctx context.Context) ([]dto.LabelO
 
 // AssignResourceToRole 为角色分配资源权限
 func (s *ResourceService) AssignResourceToRole(ctx context.Context, roleID uint, resourceIDs []uint) error {
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 先清除原有权限
 		tx.Exec("DELETE FROM t_role_resource WHERE role_id = ?", roleID)
 
@@ -277,6 +303,10 @@ func (s *ResourceService) AssignResourceToRole(ctx context.Context, roleID uint,
 		slog.Info("资源权限分配完成", "role_id", roleID, "resources", resourceIDs)
 		return nil
 	})
+	if err == nil {
+		s.InvalidateResourceRolesCache()
+	}
+	return err
 }
 
 // GetResourcesByRole 获取角色的资源权限列表(用于RBAC中间件)
@@ -296,8 +326,17 @@ func (s *ResourceService) GetResourcesByRole(ctx context.Context, roleID uint) (
 }
 
 // ListResourceRoles 查询所有资源-角色映射 (用于RBAC中间件权限检查)
-// 对标Java RoleMapper.listResourceRoles()
+// 对标Java RoleMapper.listResourceRoles()；带 15s 内存缓存，资源/角色映射变更时主动失效
 func (s *ResourceService) ListResourceRoles(ctx context.Context) ([]dto.ResourceRoleDTO, error) {
+	s.rolesCacheMu.RLock()
+	if s.rolesCache != nil && time.Now().Before(s.rolesCacheExpire) {
+		cached := make([]dto.ResourceRoleDTO, len(s.rolesCache))
+		copy(cached, s.rolesCache)
+		s.rolesCacheMu.RUnlock()
+		return cached, nil
+	}
+	s.rolesCacheMu.RUnlock()
+
 	type ResourceRoleRow struct {
 		ResourceID    uint   `gorm:"column:resource_id"`
 		URL           string `gorm:"column:url"`
@@ -338,6 +377,11 @@ func (s *ResourceService) ListResourceRoles(ctx context.Context) ([]dto.Resource
 	for _, v := range groupMap {
 		result = append(result, *v)
 	}
+
+	s.rolesCacheMu.Lock()
+	s.rolesCache = result
+	s.rolesCacheExpire = time.Now().Add(resourceRolesCacheTTL)
+	s.rolesCacheMu.Unlock()
 
 	return result, nil
 }

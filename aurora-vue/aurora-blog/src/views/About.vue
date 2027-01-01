@@ -76,7 +76,7 @@ import '@/styles/prism-aurora-future.css'
 import api from '@/api/api'
 import emitter from '@/utils/mitt'
 import { v3ImgPreviewFn } from 'v3-img-preview'
-import markdownToHtml from '@/utils/markdown'
+import { markdownToHtmlWithMermaid } from '@/utils/markdown'
 
 export default defineComponent({
   name: 'About',
@@ -170,11 +170,13 @@ export default defineComponent({
     }
     const fetchAbout = () => {
       api.getAbout().then(({ data }) => {
-        data.data.content = markdownToHtml(data.data.content)
-        reactiveData.about = data.data.content
-        waitForPostRef(() => {
-          Prism.highlightAll()
-          initTocbot()
+        markdownToHtmlWithMermaid(data.data.content).then((html: string) => {
+          data.data.content = html
+          reactiveData.about = data.data.content
+          waitForPostRef(() => {
+            Prism.highlightAll()
+            initTocbot()
+          })
         })
       }).catch(() => {
         reactiveData.about = '<p style="color:var(--text-dim);text-align:center;padding:2rem;">加载失败，请刷新重试</p>'

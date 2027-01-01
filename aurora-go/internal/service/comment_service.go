@@ -404,7 +404,8 @@ func (s *CommentService) GetCommentsByArticle(ctx context.Context, articleID uin
 		comments = []model.Comment{}
 	}
 
-	return s.buildCommentTree(comments), nil
+	likes := s.batchCommentLikeCounts(ctx, comments)
+	return s.buildCommentTree(comments, likes), nil
 }
 
 // GetLatestComments 获取最新的评论列表（扁平结构，用于侧边栏）
@@ -470,9 +471,10 @@ func (s *CommentService) GetCommentsByTalk(ctx context.Context, talkID uint) ([]
 		return nil, fmt.Errorf("查询说说评论失败: %w", err)
 	}
 
+	likes := s.batchCommentLikeCounts(ctx, comments)
 	list := make([]dto.CommentDTO, len(comments))
 	for i, c := range comments {
-		list[i] = s.toCommentDTO(&c)
+		list[i] = s.toCommentDTO(&c, likes[c.ID])
 	}
 	return list, nil
 }
@@ -537,8 +539,14 @@ func (s *CommentService) ListComments(ctx context.Context, commentVO vo.CommentV
 			Order("create_time ASC").
 			Find(&replies)
 
+		// 批量获取父评论与子评论点赞数（单次 Redis pipeline）
+		allComments := make([]model.Comment, 0, len(comments)+len(replies))
+		allComments = append(allComments, comments...)
+		allComments = append(allComments, replies...)
+		likeCounts := s.batchCommentLikeCounts(ctx, allComments)
+
 		// 构建评论树
-		tree := s.buildCommentTreeWithReplies(comments, replies)
+		tree := s.buildCommentTreeWithReplies(comments, replies, likeCounts)
 
 		return &dto.PageResultDTO{
 			List:     tree,
@@ -557,7 +565,7 @@ func (s *CommentService) ListComments(ctx context.Context, commentVO vo.CommentV
 }
 
 // buildCommentTreeWithReplies 构建带子评论的树形结构
-func (s *CommentService) buildCommentTreeWithReplies(parents []model.Comment, replies []model.Comment) []dto.CommentTreeDTO {
+func (s *CommentService) buildCommentTreeWithReplies(parents []model.Comment, replies []model.Comment, likeCounts map[uint]int64) []dto.CommentTreeDTO {
 	replyMap := make(map[uint][]model.Comment)
 	for _, r := range replies {
 		replyMap[r.ParentID] = append(replyMap[r.ParentID], r)
@@ -566,22 +574,22 @@ func (s *CommentService) buildCommentTreeWithReplies(parents []model.Comment, re
 	tree := make([]dto.CommentTreeDTO, len(parents))
 	for i, p := range parents {
 		tree[i] = dto.CommentTreeDTO{
-			CommentDTO: s.toCommentDTO(&p),
-			Replies:    s.convertToTreeDTOs(replyMap[p.ID]),
+			CommentDTO: s.toCommentDTO(&p, likeCounts[p.ID]),
+			Replies:    s.convertToTreeDTOs(replyMap[p.ID], likeCounts),
 		}
 	}
 	return tree
 }
 
 // convertToTreeDTOs 将 Comment 列表转换为 CommentTreeDTO 列表（一层深度）
-func (s *CommentService) convertToTreeDTOs(comments []model.Comment) []dto.CommentTreeDTO {
+func (s *CommentService) convertToTreeDTOs(comments []model.Comment, likeCounts map[uint]int64) []dto.CommentTreeDTO {
 	if len(comments) == 0 {
 		return []dto.CommentTreeDTO{}
 	}
 	result := make([]dto.CommentTreeDTO, len(comments))
 	for i, c := range comments {
 		result[i] = dto.CommentTreeDTO{
-			CommentDTO: s.toCommentDTO(&c),
+			CommentDTO: s.toCommentDTO(&c, likeCounts[c.ID]),
 			Replies:    []dto.CommentTreeDTO{}, // 子评论不递归，只展示一层
 		}
 	}
@@ -624,15 +632,31 @@ func (s *CommentService) ListAdminComments(ctx context.Context, cond dto.Conditi
 		return nil, fmt.Errorf("查询评论列表失败: %w", err)
 	}
 
+	// 批量获取当前页评论点赞数（单次 Redis pipeline）
+	likeCounts := s.batchCommentLikeCounts(ctx, comments)
 	list := make([]dto.CommentAdminDTO, len(comments))
 	for i, c := range comments {
-		list[i] = s.toCommentAdminDTO(&c)
+		list[i] = s.toCommentAdminDTO(&c, likeCounts[c.ID])
 	}
 
-	// BUG-013：全量已通过/待审核计数
+	// BUG-013：全量已通过/待审核计数（一次 GROUP BY 查询替代两次 COUNT）
 	var countApproved, countPending int64
-	s.db.WithContext(ctx).Model(&model.Comment{}).Where("is_review = 1").Count(&countApproved)
-	s.db.WithContext(ctx).Model(&model.Comment{}).Where("is_review = 0").Count(&countPending)
+	var reviewRows []struct {
+		IsReview int8  `gorm:"column:is_review"`
+		Cnt      int64 `gorm:"column:cnt"`
+	}
+	if err := s.db.WithContext(ctx).Model(&model.Comment{}).
+		Select("is_review, COUNT(*) AS cnt").
+		Group("is_review").
+		Find(&reviewRows).Error; err == nil {
+		for _, row := range reviewRows {
+			if row.IsReview == 1 {
+				countApproved = row.Cnt
+			} else {
+				countPending += row.Cnt
+			}
+		}
+	}
 
 	// 批量查询标题（优化N+1问题）
 	if len(comments) > 0 {
@@ -905,13 +929,13 @@ func (s *CommentService) decrementCommentCount(tx *gorm.DB, commentType int8, to
 	// t_article/t_talk/t_friend_link 表无 comment_count 列，跳过
 }
 
-func (s *CommentService) buildCommentTree(comments []model.Comment) []dto.CommentTreeDTO {
+func (s *CommentService) buildCommentTree(comments []model.Comment, likeCounts map[uint]int64) []dto.CommentTreeDTO {
 	commentMap := make(map[uint]*dto.CommentTreeDTO)
 	var roots []dto.CommentTreeDTO
 
 	// 先转为DTO并建立映射
 	for _, c := range comments {
-		dto := s.toCommentTreeDTO(&c)
+		dto := s.toCommentTreeDTO(&c, likeCounts[c.ID])
 		commentMap[c.ID] = &dto
 	}
 
@@ -929,14 +953,26 @@ func (s *CommentService) buildCommentTree(comments []model.Comment) []dto.Commen
 	return roots
 }
 
-func (s *CommentService) toCommentDTO(c *model.Comment) dto.CommentDTO {
+// batchCommentLikeCounts 批量获取评论点赞数（单次 Redis pipeline，避免逐条 SCARD 的 N+1 往返）
+func (s *CommentService) batchCommentLikeCounts(ctx context.Context, comments []model.Comment) map[uint]int64 {
+	if s.statsService == nil || len(comments) == 0 {
+		return map[uint]int64{}
+	}
+	ids := make([]uint, 0, len(comments))
+	for i := range comments {
+		ids = append(ids, comments[i].ID)
+	}
+	return s.statsService.GetCommentLikeCounts(ctx, ids)
+}
+
+func (s *CommentService) toCommentDTO(c *model.Comment, likeCount int64) dto.CommentDTO {
 	dto := dto.CommentDTO{
 		ID:         c.ID,
 		UserID:     c.UserID,
 		Content:    c.CommentContent,
 		Type:       c.Type,
 		ParentID:   c.ParentID,
-		LikeCount:  s.getCommentLikeCount(c.ID),
+		LikeCount:  likeCount,
 		IsReview:   c.IsReview,
 		CreateTime: c.CreateTime,
 	}
@@ -950,14 +986,14 @@ func (s *CommentService) toCommentDTO(c *model.Comment) dto.CommentDTO {
 	return dto
 }
 
-func (s *CommentService) toCommentTreeDTO(c *model.Comment) dto.CommentTreeDTO {
+func (s *CommentService) toCommentTreeDTO(c *model.Comment, likeCount int64) dto.CommentTreeDTO {
 	return dto.CommentTreeDTO{
-		CommentDTO: s.toCommentDTO(c),
+		CommentDTO: s.toCommentDTO(c, likeCount),
 		Replies:    []dto.CommentTreeDTO{},
 	}
 }
 
-func (s *CommentService) toCommentAdminDTO(c *model.Comment) dto.CommentAdminDTO {
+func (s *CommentService) toCommentAdminDTO(c *model.Comment, likeCount int64) dto.CommentAdminDTO {
 	dto := dto.CommentAdminDTO{
 		ID:             c.ID,
 		UserID:         c.UserID,
@@ -967,7 +1003,7 @@ func (s *CommentService) toCommentAdminDTO(c *model.Comment) dto.CommentAdminDTO
 		ReplyUserID:    c.ReplyUserID,
 		ParentID:       c.ParentID,
 		IsReview:       c.IsReview,
-		LikeCount:      s.getCommentLikeCount(c.ID),
+		LikeCount:      likeCount,
 		CreateTime:     c.CreateTime,
 	}
 	// 评论人信息
@@ -1015,15 +1051,6 @@ func commentTypeStr(t int8) string {
 	case 5: return "说说"
 	default: return "其他"
 	}
-}
-
-// getCommentLikeCount 获取评论点赞数（从 Redis）
-func (s *CommentService) getCommentLikeCount(commentID uint) int64 {
-	if s.statsService == nil {
-		return 0
-	}
-	count, _ := s.statsService.GetCommentLikeCount(context.Background(), commentID)
-	return count
 }
 
 // hasType 检查评论列表中是否包含指定类型

@@ -61,6 +61,10 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id: string) {
+          // Vite 预加载辅助函数固定放入入口侧小块，避免被合并进按需加载的 mermaid 异步分块导致首屏预加载
+          if (id.includes('preload-helper') || id.includes('modulepreload-polyfill')) {
+            return 'vite-preload';
+          }
           // Vue ecosystem - separate chunks for better caching
           if (id.includes('node_modules')) {
             // Vue core (reactivity, runtime-core, etc.)
@@ -83,8 +87,16 @@ export default defineConfig({
             if (id.includes('element-plus')) {
               return 'element-plus';
             }
+            // Mermaid 渲染插件不参与手动分包，交由动态 import() 自动生成独立异步 chunk
+            if (id.includes('@agoose77/markdown-it-mermaid')) {
+              return;
+            }
+            // Prism 代码高亮独立拆包（仅文章/关于页按需加载）
+            if (id.includes('prismjs')) {
+              return 'prism';
+            }
             // Markdown processing
-            if (id.includes('markdown-it') || id.includes('mavon-editor') || id.includes('prismjs')) {
+            if (id.includes('markdown-it') || id.includes('mavon-editor')) {
               return 'markdown';
             }
             // Tocbot
@@ -95,11 +107,8 @@ export default defineConfig({
             if (id.includes('axios')) {
               return 'axios';
             }
-            // Other node_modules - group by first-level directory
-            const match = id.match(/node_modules\/([^/]+)/);
-            if (match) {
-              return `vendor-${match[1]}`;
-            }
+            // 其余第三方依赖（含 mermaid 渲染链路）交由构建器自动按动态/同步引用拆分，
+            // 避免把 Mermaid 依赖提升到首屏预加载列表
           }
         }
       }

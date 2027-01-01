@@ -87,7 +87,7 @@ import { useCategoryStore } from '@/stores/Category'
 import { useI18n } from 'vue-i18n'
 import Paginator from '@/components/Paginator.vue'
 import api from '@/api/api'
-import markdownToHtml from '@/utils/markdown'
+import { cleanExcerpt } from '@/utils/excerpt'
 
 export default defineComponent({
   name: 'Home',
@@ -160,19 +160,13 @@ export default defineComponent({
         // 后端返回: { topArticle: ArticleCardDTO, featuredArticles: ArticleCardDTO[] }
         if (data.data.topArticle) {
           const topArticle = data.data.topArticle
-          topArticle.articleContent = markdownToHtml(topArticle.articleContent)
-            .replace(/<\/?[^>]*>/g, '')
-            .replace(/[|]*\n/, '')
-            .replace(/&npsp;/gi, '')
+          topArticle.articleContent = cleanExcerpt(topArticle.articleContent)
           articleStore.topArticle = topArticle
         }
 
         if (data.data.featuredArticles && Array.isArray(data.data.featuredArticles)) {
           data.data.featuredArticles.forEach((item: any) => {
-            item.articleContent = markdownToHtml(item.articleContent)
-              .replace(/<\/?[^>]*>/g, '')
-              .replace(/[|]*\n/, '')
-              .replace(/&npsp;/gi, '')
+            item.articleContent = cleanExcerpt(item.articleContent)
           })
           articleStore.featuredArticles = data.data.featuredArticles
         }
@@ -194,10 +188,7 @@ export default defineComponent({
           .then(({ data }) => {
             if (data.flag) {
               data.data.records.forEach((item: any) => {
-                item.articleContent = markdownToHtml(item.articleContent)
-                  .replace(/<\/?[^>]*>/g, '')
-                  .replace(/[|]*\n/, '')
-                  .replace(/&npsp;/gi, '')
+                item.articleContent = cleanExcerpt(item.articleContent)
               })
               articleStore.articles = data.data.records
               pagination.total = data.data.count
@@ -218,10 +209,7 @@ export default defineComponent({
         })
         .then(({ data }) => {
           data.data.records.forEach((item: any) => {
-            item.articleContent = markdownToHtml(item.articleContent)
-              .replace(/<\/?[^>]*>/g, '')
-              .replace(/[|]*\n/, '')
-              .replace(/&nbsp;/gi, '')
+            item.articleContent = cleanExcerpt(item.articleContent)
           })
           articleStore.articles = data.data.records
           pagination.total = data.data.count

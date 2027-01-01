@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -13,6 +14,14 @@ import (
 	"github.com/aurora-go/aurora/internal/dto"
 	"github.com/aurora-go/aurora/internal/infrastructure/mq"
 	"github.com/aurora-go/aurora/internal/infrastructure/search"
+)
+
+const (
+	maxwellRetryQueue  = "aurora.maxwell.retry" // 延时重试队列（TTL 后死信回主队列）
+	maxwellDeadQueue   = "aurora.maxwell.dead"  // 重试耗尽死信队列（人工排查/重放）
+	maxwellMaxRetries  = 5                      // 最大重试次数
+	maxwellRetryTTLMs  = 5000                   // 重试间隔 5 秒
+	maxwellRetryHeader = "maxwell-retry-count"  // 自定义重试计数 Header
 )
 
 // MaxwellConsumer Maxwell ES同步消费者
@@ -45,14 +54,27 @@ func (c *MaxwellConsumer) Start() error {
 		return fmt.Errorf("declare maxwell queue failed: %w", err)
 	}
 
-	// Step 2: 注册消费者
+	// Step 2: 声明延时重试队列与死信队列
+	// 重试队列 TTL 到期后死信回主队列；超过最大重试次数转死信队列，避免毒消息无限 requeue 空转
+	if _, err := c.ch.QueueDeclare(maxwellRetryQueue, true, false, false, false, amqp.Table{
+		"x-message-ttl":             int32(maxwellRetryTTLMs),
+		"x-dead-letter-exchange":    "",
+		"x-dead-letter-routing-key": queue.Name,
+	}); err != nil {
+		return fmt.Errorf("declare maxwell retry queue failed: %w", err)
+	}
+	if _, err := c.ch.QueueDeclare(maxwellDeadQueue, true, false, false, false, nil); err != nil {
+		return fmt.Errorf("declare maxwell dead queue failed: %w", err)
+	}
+
+	// Step 3: 注册消费者
 	msgs, err := c.ch.Consume(
-		queue.Name, // queue
-		"maxwell-consumer",    // consumer tag
-		false,                 // auto-ack: false → 手动确认
-		false,                 // exclusive
-		false,                 // no-local
-		false,                 // no-wait
+		queue.Name,         // queue
+		"maxwell-consumer", // consumer tag
+		false,              // auto-ack: false → 手动确认
+		false,              // exclusive
+		false,              // no-local
+		false,              // no-wait
 		nil,
 	)
 	if err != nil {
@@ -63,19 +85,24 @@ func (c *MaxwellConsumer) Start() error {
 		"queue", constant.QueueMaxwellSync,
 		"exchange", constant.ExchangeTopic,
 		"routing_key", constant.RoutingKeyMaxwellDB,
+		"retry_queue", maxwellRetryQueue,
+		"dead_queue", maxwellDeadQueue,
 	)
 
-	// Step 3: 消费消息循环
+	// Step 4: 消费消息循环
 	go func() {
 		for msg := range msgs {
 			if err := c.processMessage(msg); err != nil {
-				// 处理失败: Nack并重入队(requeue=true), 让其他消费者重试或延迟处理
-				c.logger.Error("❌ 处理Maxwell消息失败",
-					"error", err,
-					"message_id", msg.MessageId,
-					"requeue", true,
-				)
-				_ = msg.Nack(false, true) // requeue=true 重入队
+				if handleErr := c.handleProcessingFailure(queue.Name, msg, err); handleErr != nil {
+					c.logger.Error("❌ Maxwell消息处理失败且入重试/死信队列失败，丢弃消息",
+						"error", err,
+						"handle_error", handleErr,
+						"message_id", msg.MessageId,
+					)
+					_ = msg.Nack(false, false)
+				} else {
+					_ = msg.Ack(false)
+				}
 			} else {
 				// 处理成功: ACK确认
 				_ = msg.Ack(false)
@@ -85,6 +112,90 @@ func (c *MaxwellConsumer) Start() error {
 	}()
 
 	return nil
+}
+
+// handleProcessingFailure 处理失败消息：累计重试进入延时队列，重试耗尽后转死信队列
+func (c *MaxwellConsumer) handleProcessingFailure(queueName string, msg amqp.Delivery, processErr error) error {
+	retry := maxwellRetryCount(msg.Headers)
+	if retry >= maxwellMaxRetries {
+		c.logger.Error("❌ Maxwell消息重试耗尽，转入死信队列",
+			"error", processErr,
+			"retry", retry,
+			"dead_queue", maxwellDeadQueue,
+			"message_id", msg.MessageId,
+		)
+		return c.republishMessage(maxwellDeadQueue, msg, maxwellRetryHeaders(msg.Headers, retry))
+	}
+	next := retry + 1
+	c.logger.Warn("Maxwell消息处理失败，进入延时重试队列",
+		"error", processErr,
+		"retry", next,
+		"max_retries", maxwellMaxRetries,
+		"retry_queue", maxwellRetryQueue,
+		"message_id", msg.MessageId,
+	)
+	return c.republishMessage(maxwellRetryQueue, msg, maxwellRetryHeaders(msg.Headers, next))
+}
+
+// republishMessage 将原消息重新发布到指定队列（使用默认交换机直投队列名）
+func (c *MaxwellConsumer) republishMessage(queueName string, msg amqp.Delivery, headers amqp.Table) error {
+	if queueName == "" {
+		return fmt.Errorf("target queue is empty")
+	}
+	return c.ch.Publish(
+		"",
+		queueName,
+		false,
+		false,
+		amqp.Publishing{
+			ContentType:  msg.ContentType,
+			Body:         msg.Body,
+			DeliveryMode: amqp.Persistent,
+			MessageId:    msg.MessageId,
+			Timestamp:    time.Now(),
+			Headers:      headers,
+		},
+	)
+}
+
+// maxwellRetryCount 从消息 Headers 中读取已重试次数
+func maxwellRetryCount(headers amqp.Table) int {
+	if headers == nil {
+		return 0
+	}
+	raw, ok := headers[maxwellRetryHeader]
+	if !ok {
+		return 0
+	}
+	switch v := raw.(type) {
+	case int:
+		return v
+	case int8:
+		return int(v)
+	case int16:
+		return int(v)
+	case int32:
+		return int(v)
+	case int64:
+		return int(v)
+	case byte:
+		return int(v)
+	case string:
+		n, _ := strconv.Atoi(v)
+		return n
+	default:
+		return 0
+	}
+}
+
+// maxwellRetryHeaders 复制原 Headers 并写入新的重试计数（不修改原消息头）
+func maxwellRetryHeaders(headers amqp.Table, retry int) amqp.Table {
+	next := make(amqp.Table, len(headers)+1)
+	for k, v := range headers {
+		next[k] = v
+	}
+	next[maxwellRetryHeader] = int32(retry)
+	return next
 }
 
 // processMessage 处理单条Binlog消息 (对标Java MaxWellConsumer.process())

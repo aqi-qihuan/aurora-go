@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -109,8 +110,8 @@ redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
 local count = redis.call('ZCARD', key)
 
 if count < limit then
-    -- 记录本次请求 (score=时间戳, member=时间戳:随机数防重复)
-    redis.call('ZADD', key, now, now .. ':' .. math.random())
+    -- 记录本次请求 (score=时间戳, member=时间戳:窗口内序号，Lua原子执行保证唯一)
+    redis.call('ZADD', key, now, now .. ':' .. tostring(count + 1))
     redis.call('PEXPIRE', key, window)
     return count + 1
 else
@@ -132,30 +133,38 @@ type RateLimiterConfig struct {
 	Burst             int           `json:"burst"`                // 允许的突发请求(预留)
 }
 
-// DefaultRateLimits 默认限流规则表 (按路径匹配前缀)
+// DefaultRateLimits 默认限流规则表 (按路径最长前缀匹配)
 var DefaultRateLimits = map[string]RateLimiterConfig{
-	"/api/users/login":     {RequestsPerSecond: 5, Window: time.Minute},      // 登录: 5次/分钟
-	"/api/users/register": {RequestsPerSecond: 3, Window: time.Minute},      // 注册: 3次/分钟
-	"/api/users/code":     {RequestsPerSecond: 1, Window: time.Minute},      // 验证码: 1次/分钟
-	"/api/users/oauth":    {RequestsPerSecond: 10, Window: time.Minute},     // OAuth: 10次/分钟
-	"/api/comments":       {RequestsPerSecond: 10, Window: time.Minute},     // 评论: 10次/分钟(防灌水)
-	"/api/admin/":         {RequestsPerSecond: 60, Window: time.Second},     // 管理后台: 60QPS
-	"/api/articles/search": {RequestsPerSecond: 20, Window: time.Second},    // 搜索: 20QPS
-	defaultPath:            {RequestsPerSecond: 100, Window: time.Second},   // 其他: 100QPS
+	"/api/users/login":      {RequestsPerSecond: 5, Window: time.Minute},       // 登录: 5次/分钟
+	"/api/users/register":   {RequestsPerSecond: 3, Window: time.Minute},       // 注册: 3次/分钟
+	"/api/users/code":       {RequestsPerSecond: 1, Window: time.Minute},       // 验证码: 1次/分钟
+	"/api/users/oauth":      {RequestsPerSecond: 10, Window: time.Minute},      // OAuth: 10次/分钟
+	"/api/users/password":   {RequestsPerSecond: 5, Window: time.Minute},       // 改密/重置密码: 5次/分钟
+	"/api/articles/access":  {RequestsPerSecond: 5, Window: time.Minute},       // 文章密码校验: 5次/分钟（防爆破）
+	"/api/comments":         {RequestsPerSecond: 10, Window: time.Minute},      // 评论: 10次/分钟(防灌水)
+	"/api/report":           {RequestsPerSecond: 30, Window: time.Minute},      // 访客上报: 30次/分钟
+	"/api/admin/":           {RequestsPerSecond: 60, Window: time.Second},      // 管理后台: 60QPS
+	"/api/articles/search":  {RequestsPerSecond: 20, Window: time.Second},      // 搜索: 20QPS
+	defaultPath:             {RequestsPerSecond: 100, Window: time.Second},     // 其他: 100QPS
 }
 
 const defaultPath = "_default_"
 
-// getRateLimitConfig 根据路径获取限流配置 (最长前缀匹配)
+// getRateLimitConfig 根据路径获取限流配置 (最长前缀匹配，避免 map 遍历顺序导致规则不确定)
 func getRateLimitConfig(path string) RateLimiterConfig {
+	var bestCfg RateLimiterConfig
+	bestLen := -1
 	for pattern, cfg := range DefaultRateLimits {
 		if pattern == defaultPath {
 			continue
 		}
-		// 前缀匹配
-		if len(path) >= len(pattern) && path[:len(pattern)] == pattern {
-			return cfg
+		if strings.HasPrefix(path, pattern) && len(pattern) > bestLen {
+			bestCfg = cfg
+			bestLen = len(pattern)
 		}
+	}
+	if bestLen >= 0 {
+		return bestCfg
 	}
 	// 返回默认配置
 	if def, ok := DefaultRateLimits[defaultPath]; ok {

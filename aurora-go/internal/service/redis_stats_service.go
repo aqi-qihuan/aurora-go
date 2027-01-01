@@ -62,6 +62,52 @@ func (s *RedisStatsService) GetTotalViews(ctx context.Context) (uint64, error) {
 	return count, nil
 }
 
+// GetArticleViews 批量获取文章浏览量（单次 pipeline，避免列表逐行 N+1 Redis 往返）
+func (s *RedisStatsService) GetArticleViews(ctx context.Context, articleIDs []uint) map[uint]uint64 {
+	result := make(map[uint]uint64, len(articleIDs))
+	if s.rdb == nil || len(articleIDs) == 0 {
+		return result
+	}
+	pipe := s.rdb.Pipeline()
+	cmds := make([]*redis.FloatCmd, len(articleIDs))
+	for i, id := range articleIDs {
+		cmds[i] = pipe.ZScore(ctx, constant.ArticleViewsRanking, fmt.Sprintf("%d", id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+		slog.Warn("批量获取文章浏览量失败", "error", err)
+		return result
+	}
+	for i, id := range articleIDs {
+		if v, err := cmds[i].Result(); err == nil && v > 0 {
+			result[id] = uint64(v)
+		}
+	}
+	return result
+}
+
+// GetArticleDetailStats 一次 pipeline 获取文章浏览量 + 点赞数（详情页从 2 次 Redis 往返降为 1 次）
+func (s *RedisStatsService) GetArticleDetailStats(ctx context.Context, articleID uint) (uint64, int64) {
+	if s.rdb == nil {
+		return 0, 0
+	}
+	pipe := s.rdb.Pipeline()
+	viewCmd := pipe.ZScore(ctx, constant.ArticleViewsRanking, fmt.Sprintf("%d", articleID))
+	likeCmd := pipe.SCard(ctx, fmt.Sprintf("article:likes:%d", articleID))
+	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+		slog.Warn("获取文章统计失败", "article_id", articleID, "error", err)
+		return 0, 0
+	}
+	var views uint64
+	if v, err := viewCmd.Result(); err == nil && v > 0 {
+		views = uint64(v)
+	}
+	var likes int64
+	if v, err := likeCmd.Result(); err == nil {
+		likes = v
+	}
+	return views, likes
+}
+
 // GetTopViewedArticles 获取浏览量最高的文章 (TOP N)
 func (s *RedisStatsService) GetTopViewedArticles(ctx context.Context, limit int64) ([]redis.Z, error) {
 	items, err := s.rdb.ZRevRangeWithScores(ctx, constant.ArticleViewsRanking, 0, limit-1).Result()
@@ -167,6 +213,29 @@ func (s *RedisStatsService) GetCommentLikeCount(ctx context.Context, commentID u
 		return 0, fmt.Errorf("获取评论点赞数失败: %w", err)
 	}
 	return count, nil
+}
+
+// GetCommentLikeCounts 批量获取评论点赞数（单次 pipeline，避免评论列表逐条 SCARD 的 N+1 往返）
+func (s *RedisStatsService) GetCommentLikeCounts(ctx context.Context, commentIDs []uint) map[uint]int64 {
+	result := make(map[uint]int64, len(commentIDs))
+	if s.rdb == nil || len(commentIDs) == 0 {
+		return result
+	}
+	pipe := s.rdb.Pipeline()
+	cmds := make([]*redis.IntCmd, len(commentIDs))
+	for i, id := range commentIDs {
+		cmds[i] = pipe.SCard(ctx, fmt.Sprintf("comment:likes:%d", id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+		slog.Warn("批量获取评论点赞数失败", "error", err)
+		return result
+	}
+	for i, id := range commentIDs {
+		if v, err := cmds[i].Result(); err == nil {
+			result[id] = v
+		}
+	}
+	return result
 }
 
 // LikeTalk 点赞说说
